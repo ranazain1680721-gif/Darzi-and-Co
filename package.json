@@ -1,0 +1,1 @@
+{"description":"Darzi & Co. — standalone online suit store (website + installable PWA app + owner panel). No external services required.","engines":{"node":">=22"},"name":"darzi-co-store","private":true,"scripts":{"dev":"node --watch server.js","start":"node server.js"},"type":"module","version":"1.0.0"}

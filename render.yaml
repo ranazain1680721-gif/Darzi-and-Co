@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: darzi-co-store
+    env: node
+    plan: free
+    buildCommand: ""
+    startCommand: node server.js
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: OWNER_PASSWORD
+        sync: false
