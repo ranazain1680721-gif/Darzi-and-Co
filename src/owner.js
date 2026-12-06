@@ -4,14 +4,14 @@ import { waNumber } from "./whatsapp.js";
 // CSRF hidden field — server replaces __CSRF__ with the session token.
 const F = '<input type="hidden" name="_csrf" value="__CSRF__">';
 const NAV_MAIN = [
-  ["/owner", "Dashboard"], ["/owner/suits", "Suits"], ["/owner/designs", "Ready Designs"],
+  ["/owner", "Dashboard"], ["/owner/suits", "Suits"], ["/owner/stock", "Stock"], ["/owner/designs", "Ready Designs"],
   ["/owner/orders", "Orders"], ["/owner/inbox", "Custom Inbox"],
 ];
 const NAV_MONEY = [
   ["/owner/accounts", "Accounts"], ["/owner/analytics", "Analytics"],
 ];
 const NAV_STORE = [
-  ["/owner/codes", "Discounts"], ["/owner/design", "Design & Colours"], ["/owner/payments", "Payments"],
+  ["/owner/codes", "Discounts"], ["/owner/design", "Design & Colours"], ["/owner/studio", "Custom Studio"], ["/owner/payments", "Payments"],
   ["/owner/whatsapp", "WhatsApp & Security"], ["/owner/social", "Social Media"], ["/owner/backup", "Backup"],
 ];
 const navLinks = (list) => list.map(([h, l]) => `<a href="${h}">${l}</a>`).join("");
@@ -87,21 +87,58 @@ const shell = (title, inner) => `<!DOCTYPE html><html lang="en"><head><meta char
 </script>
 </body></html>`;
 
-export function loginPage(error = "", { defaultPw = false } = {}) {
+export function loginPage(error = "", { defaultPw = false, note = "" } = {}) {
   return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Owner Login</title><meta name="robots" content="noindex"><meta name="csrf-token" content="__CSRF__"><link rel="stylesheet" href="/style.css"></head>
 <body class="owner"><div class="auth-wrap">
 <main class="auth-card"><p class="auth-logo">Darzi &amp; Co.</p><p class="auth-sub">OWNER PANEL</p>
 <h2 style="font-size:20px;text-align:center">Owner Login</h2>
 ${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
+${note ? `<p class="ok-note">${esc(note)}</p>` : ""}
 ${defaultPw ? `<p class="ok-note"><strong>Local mode:</strong> you are still using the default password <code>change-me-now</code>. Set OWNER_PASSWORD on your hosting before going live.</p>` : ""}
 <form method="post" action="/owner/login" class="form" style="max-width:none">${F}${F}
 <label>Password <span class="pw-wrap"><input type="password" name="password" id="pw" required autocomplete="current-password"><button class="pw-toggle" type="button" id="pw-toggle" aria-label="Show or hide password">Show</button></span></label>
 <button class="btn" type="submit" style="width:100%">Log in</button></form>
+<p style="text-align:center;margin:.8rem 0 0"><a href="/owner/forgot">Forgot password?</a></p>
 <p class="fine">Too many wrong attempts locks login for 10 minutes. If you saved an admin WhatsApp number, a 6-digit code is asked next (two-factor). Use HTTPS on your live site so the password travels encrypted.</p>
 </main></div>
 <script>document.getElementById("pw-toggle").addEventListener("click",function(){var i=document.getElementById("pw");var show=i.type==="password";i.type=show?"text":"password";this.textContent=show?"Hide":"Show";});</script>
 </body></html>`;
+}
+
+export function forgotPage({ error = "", hasNumber = false } = {}) {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forgot Password — Owner Panel</title><meta name="robots" content="noindex"><meta name="csrf-token" content="__CSRF__"><link rel="stylesheet" href="/style.css"></head>
+<body class="owner"><div class="auth-wrap">
+<main class="auth-card"><p class="auth-logo">Darzi &amp; Co.</p><p class="auth-sub">OWNER PANEL</p>
+<h2 style="font-size:20px;text-align:center">Forgot Password</h2>
+${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
+${hasNumber ? `<p>We will send a 6-digit reset code to your saved admin WhatsApp number. The code expires in 10 minutes.</p>
+<form method="post" action="/owner/forgot" class="form" style="max-width:none">${F}
+<button class="btn" type="submit" style="width:100%">Send Reset Code</button></form>`
+: `<p class="error" role="alert">Password recovery is not available here: no admin WhatsApp number is saved in this store, so there is nowhere safe to send a reset code.</p>
+<p>To get back in, change the <code>OWNER_PASSWORD</code> value in your hosting settings (for example Render → your service → Environment) and restart the store — then log in with the new password. Once you are in, save your WhatsApp number under WhatsApp &amp; Security so recovery works next time.</p>`}
+<p style="text-align:center;margin:.8rem 0 0"><a href="/owner/login">← Back to login</a></p>
+</main></div></body></html>`;
+}
+
+export function resetPage({ error = "", localCode = "", cloudSent = false, attemptsLeft = null } = {}) {
+  return `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reset Password — Owner Panel</title><meta name="robots" content="noindex"><meta name="csrf-token" content="__CSRF__"><link rel="stylesheet" href="/style.css"></head>
+<body class="owner"><div class="auth-wrap">
+<main class="auth-card"><p class="auth-logo">Darzi &amp; Co.</p><p class="auth-sub">OWNER PANEL</p>
+<h2 style="font-size:20px;text-align:center">Set a New Password</h2>
+${cloudSent ? `<p class="ok-note">A reset code was sent to your admin WhatsApp number. It expires in <strong>10 minutes</strong>.</p>`
+  : `<p class="ok-note"><strong>Local mode:</strong> WhatsApp Cloud API is not configured on this server, so your reset code is shown here instead of being sent: <strong style="font-size:1.35rem">${esc(localCode)}</strong><br><span class="fine">Anyone who can see this screen could use the code — only use local mode on your own computer.</span></p>`}
+${attemptsLeft !== null ? `<p class="fine">Attempts remaining: ${attemptsLeft} of 5 · Code lifetime: 10 minutes</p>` : ""}
+${error ? `<p class="error" role="alert">${esc(error)}</p>` : ""}
+<form method="post" action="/owner/reset" class="form" style="max-width:none">${F}
+<label>6-digit code <input name="code" required inputmode="numeric" autocomplete="one-time-code" maxlength="6"></label>
+<label>New password (at least 8 characters) <input type="password" name="password" required minlength="8" autocomplete="new-password"></label>
+<label>Type the new password again <input type="password" name="password2" required minlength="8" autocomplete="new-password"></label>
+<button class="btn" type="submit" style="width:100%">Set New Password</button></form>
+<p class="fine">After the reset, all open panel sessions are signed out and you log in with the new password.</p>
+</main></div></body></html>`;
 }
 
 export function verifyPage({ error = "", localCode = "", cloudSent = false, attemptsLeft = null } = {}) {
@@ -257,14 +294,22 @@ const ORDER_STATUSES = ["New", "Confirmed", "Stitched / Packed", "Shipped", "Del
 export function ordersPage(orders) {
   const rows = orders.map((o) => {
     const items = JSON.parse(o.items || "[]").map((i) => `${esc(i.name)} (${esc(i.size)}/${esc(i.fit)}) ×${i.qty}`).join("<br>");
-    const canMarkPaid = ["Awaiting verification", "Gateway pending", "Unpaid"].includes(o.payment_status);
+    const received = Number(o.amount_received) || 0;
+    const balance = Math.max(0, Number(o.total) - received);
+    const isPaid = o.payment_status === "Paid";
+    const canMarkPaid = !isPaid && o.status !== "Cancelled";
     return `<tr><td data-label="Order">${esc(o.code)}${o.source === "offline" ? ` <span class="status-badge st-offline">Offline</span>` : ""}<br><span class="fine">${esc(String(o.created_at).slice(0, 16))}</span>${o.notes ? `<br><span class="fine">Note: ${esc(o.notes)}</span>` : ""}<br><a href="/order/${esc(o.code)}/invoice" target="_blank" rel="noopener">Bill / Invoice</a></td>
     <td data-label="Customer">${esc(o.customer)}<br>${esc(o.phone)}<br><span class="fine">${esc(o.address)}</span></td>
-    <td data-label="Items">${items}</td><td data-label="Payment / Total">${esc(o.payment)}<br>${rs(o.total)}${o.discount_code ? `<br><span class="fine">Code: ${esc(o.discount_code)} (−${rs(o.discount_amount)})</span>` : ""}${o.payment_status ? `<br><span class="fine">Payment status: <strong>${esc(o.payment_status)}</strong></span>` : ""}${o.payment_tid ? `<br><span class="fine">TID: ${esc(o.payment_tid)}</span>` : ""}${canMarkPaid ? `<form method="post" action="/owner/orders/${o.id}/paid" style="margin-top:.4rem">${F}<button class="btn small" type="submit">Mark Paid</button></form>` : ""}</td>
-    <td data-label="Status">${statusBadge(o.status)}<form method="post" action="/owner/orders/${o.id}/status" style="margin-top:.45rem;display:flex;gap:.4rem" onsubmit="return statusConfirm(this)">${F}<select name="status" aria-label="Change status for ${esc(o.code)}">
+    <td data-label="Items">${items}</td><td data-label="Payment / Total">${esc(o.payment)}<br>${rs(o.total)}${o.discount_code ? `<br><span class="fine">Code: ${esc(o.discount_code)} (−${rs(o.discount_amount)})</span>` : ""}${o.payment_status ? `<br><span class="fine">Payment status: <strong>${esc(o.payment_status)}</strong></span>` : ""}${o.payment_tid ? `<br><span class="fine">TID: ${esc(o.payment_tid)}</span>` : ""}
+    <br><span class="fine">Received: <strong>${rs(received)}</strong> · Balance due: <strong>${rs(balance)}</strong></span>
+    ${canMarkPaid ? `<form method="post" action="/owner/orders/${o.id}/paid" style="margin-top:.4rem">${F}<input type="hidden" name="mark" value="paid"><button class="btn small" type="submit">Mark Paid</button></form>` : ""}
+    ${isPaid ? `<form method="post" action="/owner/orders/${o.id}/paid" style="margin-top:.4rem">${F}<input type="hidden" name="mark" value="unpaid"><button class="btn small ghost" type="submit">Mark Unpaid</button></form>` : ""}
+    ${o.status !== "Cancelled" ? `<form method="post" action="/owner/orders/${o.id}/received" style="margin-top:.4rem;display:flex;gap:.35rem;align-items:center">${F}<input type="number" name="amount" min="1" placeholder="Rs received" aria-label="Record a payment received for ${esc(o.code)}" style="width:110px"><button class="btn small ghost" type="submit">Record Payment</button></form>` : ""}</td>
+    <td data-label="Status">${statusBadge(o.status)}<form method="post" action="/owner/orders/${o.id}/status" style="margin-top:.45rem" onsubmit="return statusConfirm(this)">${F}<span style="display:flex;gap:.4rem"><select name="status" aria-label="Change status for ${esc(o.code)}">
       ${ORDER_STATUSES.map((st) => `<option ${o.status === st ? "selected" : ""}>${st}</option>`).join("")}
-    </select><button class="btn small" type="submit">Save</button></form>
-    <span class="fine">Delivered / Returned update Accounts automatically. Customers see the same status on Track Order.</span></td></tr>`;
+    </select><button class="btn small" type="submit">Save</button></span>
+    <label style="display:block;margin-top:.45rem">Delivery cost you paid the courier (Rs) <input type="number" name="delivery_cost" min="0" value="${Number(o.delivery_cost) || 0}" aria-label="Delivery cost for ${esc(o.code)}" style="width:120px"></label></form>
+    <span class="fine">When you mark an order Delivered, type what YOU paid the courier above — delivery is free for the customer, not for you. If the order is later Returned, that amount counts as a loss in Accounts. Customers see the same status on Track Order.</span></td></tr>`;
   }).join("");
   return shell("Orders", `<div style="display:flex;justify-content:space-between;align-items:center;gap:1rem;flex-wrap:wrap"><h1>Orders</h1><a class="btn" href="/owner/orders/new">+ Add Manual Order</a></div>
   <p class="fine">Use <strong>Add Manual Order</strong> for orders taken offline — in the shop, on the phone or on WhatsApp. Stock is reduced automatically and the order counts in Accounts like an online order.</p>
@@ -362,13 +407,23 @@ export function paymentsPage(s, saved = false) {
 }
 
 export function inboxPage(list) {
+  const parse = (v, dflt) => { try { const x = JSON.parse(v || ""); return x ?? dflt; } catch { return dflt; } };
   const rows = list.map((c) => {
     const wa = waNumber(c.phone);
+    const details = parse(c.details, {});
+    const meas = parse(c.measurements_json, null);
+    let refImgs = parse(c.reference_images, []);
+    if (!Array.isArray(refImgs) || !refImgs.length) refImgs = c.reference_image ? [c.reference_image] : [];
+    const detailTxt = Object.entries(details || {}).map(([k, v]) => `${esc(k)}: ${esc(v)}`).join(" · ");
     return `<article class="review"><h3 style="font-family:Manrope,sans-serif;font-size:17px">${esc(c.name)} — ${esc(c.style)}${c.design_name ? ` <span class="fine">(Ready design: ${esc(c.design_name)})</span>` : ""}</h3>
   <p>Phone: ${esc(c.phone)} ${c.email ? "· Email: " + esc(c.email) : ""} · ${esc(String(c.created_at).slice(0, 16))} · Status: <strong>${esc(c.status)}</strong></p>
-  <p>Fabric: ${esc(c.fabric)} · Colour: <span class="swatch" style="background:${esc(c.colour)}"></span> ${esc(c.colour)} · Depth: ${c.opacity}%</p>
-  <p>Measurements: ${esc(c.measurements || "—")}</p><p>Notes: ${esc(c.notes || "—")}</p>
-  ${c.reference_image ? `<p>Reference photo:<br><img src="${esc(c.reference_image)}" alt="Customer reference for ${esc(c.name)}" width="160" height="160" style="object-fit:cover;border-radius:8px"></p>` : ""}
+  ${c.cloth_name ? `<p>Cloth: <span class="swatch" style="background:${esc(c.cloth_colour || "#ccc")}"></span> <strong>${esc(c.cloth_name)}</strong></p>` : `<p>Cloth: not in the catalogue — customer chose a theme colour: <span class="swatch" style="background:${esc(c.colour)}"></span> ${esc(c.colour)} · Depth: ${c.opacity}%</p>`}
+  ${c.quality_name ? `<p>Stitching quality: <strong>${esc(c.quality_name)}</strong></p>` : `<p>Fabric: ${esc(c.fabric)}</p>`}
+  ${c.estimate ? `<p>Estimate shown to the customer: <strong>${rs(c.estimate)}</strong> <span class="fine">(cloth + stitching — confirm the final price with the customer)</span></p>` : ""}
+  ${detailTxt ? `<p>Design details: ${detailTxt}</p>` : ""}
+  ${meas && Object.keys(meas).length ? `<p>Measurements (inches):</p><ul class="meas-list">${Object.entries(meas).map(([k, v]) => `<li><strong>${esc(k)}:</strong> ${esc(v)}</li>`).join("")}</ul>` : ""}
+  <p>Measurements / fit notes: ${esc(c.measurements || "—")}</p><p>Notes: ${esc(c.notes || "—")}</p>
+  ${refImgs.length ? `<p>Reference photo${refImgs.length > 1 ? "s" : ""}:<br>${refImgs.map((u) => `<img src="${esc(u)}" alt="Customer reference for ${esc(c.name)}" width="160" height="160" style="object-fit:cover;border-radius:8px;margin-right:.4rem">`).join("")}</p>` : ""}
   <p><a class="btn small ghost" href="tel:${esc(c.phone)}">Call</a> ${wa ? `<a class="btn small ghost" target="_blank" rel="noopener" href="https://wa.me/${wa}">WhatsApp</a>` : ""}
   <form method="post" action="/owner/inbox/${c.id}/status" style="display:inline-flex;gap:.4rem;margin-left:.4rem">${F}<select name="status" aria-label="Request status">
   ${["New", "Contacted", "In Production", "Done"].map((st) => `<option ${c.status === st ? "selected" : ""}>${st}</option>`).join("")}
@@ -387,6 +442,13 @@ export function designsAdminPage(designs) {
 }
 export function designForm(d = {}) {
   const v = (k, dflt = "") => esc(d[k] ?? dflt);
+  let extras = [];
+  try { extras = JSON.parse(d.images || "[]"); if (!Array.isArray(extras)) extras = []; } catch { extras = []; }
+  const CHOICES = ["/images/designer-design.webp", "/images/custom-fabric.webp", "/images/designer-board.jpg", "/images/hero-suit.webp", "/images/custom-emerald.jpg"];
+  const extraField = (n) => `
+    <label>Photo ${n} — upload <input type="file" name="photo${n}" accept="image/*"></label>
+    <label>Photo ${n} — or choose a store photo <select name="image_choice${n}"><option value="">— keep current / choose —</option>${CHOICES.map((u) => `<option value="${u}" ${extras[n - 2] === u ? "selected" : ""}>${u.replace("/images/", "")}</option>`).join("")}</select></label>
+    <label>Photo ${n} — or paste an image address (leave blank for no photo ${n}) <input name="image${n}" value="${esc(extras[n - 2] || "")}"></label>`;
   return shell(d.id ? "Edit Ready Design" : "New Ready Design", `<h1>${d.id ? "Edit" : "New"} Ready Design</h1>
   <form method="post" action="/owner/designs/save" enctype="multipart/form-data" class="form" style="max-width:760px" data-warn>${F}
   ${d.id ? `<input type="hidden" name="id" value="${d.id}">` : ""}
@@ -395,11 +457,15 @@ export function designForm(d = {}) {
   <label>Starting price (Rs) <input name="price" type="number" min="0" value="${v("price", 0)}"></label>
   <label>Description <textarea name="description" rows="3">${v("description")}</textarea></label>
   </fieldset>
-  <fieldset><legend>Photo</legend>
-    <label>Upload a photo <input type="file" name="photo" accept="image/*"></label>
-    <label>Or choose a store photo <select name="image_choice"><option value="">— choose —</option>${["/images/designer-design.webp", "/images/custom-fabric.webp", "/images/designer-board.jpg", "/images/hero-suit.webp", "/images/custom-emerald.jpg"].map((u) => `<option value="${u}" ${d.image === u ? "selected" : ""}>${u.replace("/images/", "")}</option>`).join("")}</select></label>
-    <label>Or paste an image address <input name="image" value="${v("image", "/images/designer-design.webp")}"></label>
-    ${d.image ? `<p style="margin:0">Current photo:<br><img src="${v("image")}" alt="" width="140" height="140" style="object-fit:cover;border-radius:8px"></p>` : ""}
+  <fieldset><legend>Photos — up to 3</legend>
+    <p class="fine" style="margin-top:0">A design can show up to 3 photos. All of them appear in the gallery on the Custom Designing and Designer pages.</p>
+    <label>Photo 1 — upload <input type="file" name="photo" accept="image/*"></label>
+    <label>Photo 1 — or choose a store photo <select name="image_choice"><option value="">— choose —</option>${CHOICES.map((u) => `<option value="${u}" ${d.image === u ? "selected" : ""}>${u.replace("/images/", "")}</option>`).join("")}</select></label>
+    <label>Photo 1 — or paste an image address <input name="image" value="${v("image", "/images/designer-design.webp")}"></label>
+    ${d.image ? `<p style="margin:0">Current photo 1:<br><img src="${v("image")}" alt="" width="140" height="140" style="object-fit:cover;border-radius:8px"></p>` : ""}
+    ${extraField(2)}
+    ${extraField(3)}
+    ${extras.length ? `<p style="margin:0">Current extra photos:<br>${extras.map((u) => `<img src="${esc(u)}" alt="" width="90" height="90" style="object-fit:cover;border-radius:8px;margin-right:.4rem">`).join("")}</p>` : ""}
   </fieldset>
   <fieldset><legend>Status</legend>
   <label><input type="checkbox" name="active" value="1" ${d.active === 0 ? "" : "checked"} style="min-height:0;width:20px;height:20px"> Live in the gallery</label>
@@ -410,33 +476,168 @@ export function designForm(d = {}) {
 
 export function accountsPage(a) {
   const stat = (val, label, neg = false) => `<div class="stat${neg ? " neg" : ""}"><strong>${val}</strong><span>${label}</span></div>`;
-  const rows = a.expenses.map((e) => `<tr><td data-label="Expense">${esc(e.label)}</td><td data-label="Amount">${rs(e.amount)}</td><td data-label="Date">${esc(String(e.created_at).slice(0, 10))}</td>
-  <td data-label="Delete"><form method="post" action="/owner/accounts/expenses/${e.id}/delete" data-confirm="Delete this expense?">${F}<button class="btn small danger" type="submit">Delete</button></form></td></tr>`).join("");
+  const rows = a.expenses.map((e) => `<tr><td data-label="Expense">${esc(e.label)}<br><span class="fine">${esc(e.category || "Other")}</span></td><td data-label="Amount">${rs(e.amount)}</td><td data-label="Date">${esc(String(e.created_at).slice(0, 10))}</td>
+  <td data-label="Actions"><a class="btn small ghost" href="/owner/accounts/expenses/${e.id}/edit">Edit</a> <form method="post" action="/owner/accounts/expenses/${e.id}/delete" data-confirm="Delete this expense?" style="display:inline">${F}<button class="btn small danger" type="submit">Delete</button></form></td></tr>`).join("");
+  const delta = (now, prev) => {
+    const d = now - prev;
+    if (d === 0) return `<span class="fine">same as last month</span>`;
+    return d > 0 ? `<span style="color:var(--brand);font-weight:700">▲ ${rs(Math.abs(d))} more than last month</span>` : `<span style="color:var(--sale);font-weight:700">▼ ${rs(Math.abs(d))} less than last month</span>`;
+  };
+  const cmp = a.compare;
   return shell("Accounts", `<h1>Accounts</h1>
-  <p class="fine">Separate accounts book for this store. Figures come from your real orders (delivered / returned) and the expenses you add below. <strong>How it works:</strong> Revenue counts DELIVERED orders only. Profit = delivered revenue − the cost price of those suits (cost price is set on each suit's edit page). Returns loss = the value of returned orders. Net = gross profit − returns handling − expenses. No figure here is invented — if there are no delivered orders, revenue is Rs 0.</p>
+  <p class="fine">The store's accounts book — a summary first. Figures come from your real orders and the entries you add. <strong>How it works:</strong> Revenue counts DELIVERED orders only. Profit = delivered revenue − the cost of those suits. Delivery is free for the customer but not for you: the delivery cost you enter when marking an order Delivered becomes a <strong>loss if that order is Returned</strong>, and is taken off the net profit below. People's full ledgers live on their own khata sheets — this page stays a summary.</p>
   <form method="get" action="/owner/accounts" class="form inline" style="margin-bottom:.6rem">
     <label>Month <input type="month" name="month" value="${esc(a.month || "")}"></label>
     <button class="btn" type="submit">Show Month</button>
     ${a.month ? `<a class="btn ghost" href="/owner/accounts">All time</a>` : ""}
-    <a class="btn ghost csv-link" href="/owner/accounts/export.csv${a.month ? "?month=" + esc(a.month) : ""}">Export CSV</a>
+    <a class="btn ghost csv-link" href="/owner/accounts/cashbook">Daily Cash Book</a>
+    <a class="btn ghost csv-link" href="/owner/accounts/export.csv${a.month ? "?month=" + esc(a.month) : ""}">Accountant Export (CSV)</a>
   </form>
   <div class="stats">
-    ${stat(a.deliveredCount, "Orders delivered")}
-    ${stat(a.returnedCount, "Orders returned")}
-    ${stat(rs(a.revenue), "Revenue from delivered orders")}
-    ${stat(rs(a.costOfDelivered), "Cost of delivered suits")}
+    ${stat(rs(a.revenue), "Revenue (delivered)")}
+    ${stat(rs(a.costOfDelivered), "Cost of delivered suits", true)}
     ${stat(rs(a.grossProfit), "Gross profit", a.grossProfit < 0)}
-    ${stat(rs(a.returnsLoss), "Value of returned orders", true)}
     ${stat(rs(a.expensesTotal), "Expenses", true)}
+    ${stat(rs(a.deliveryLoss), "Delivery loss on returns", true)}
     ${stat(rs(a.netProfit), a.netProfit >= 0 ? "Net profit" : "Net loss", a.netProfit < 0)}
+    ${stat(rs(a.toReceive), "To receive (all khata)")}
+    ${stat(rs(a.toPay), "To pay (all khata)", a.toPay > 0)}
   </div>
+  <p class="fine" style="margin-top:-.4rem">Delivered orders: ${a.deliveredCount} · Returned orders: ${a.returnedCount} (value of returned orders: ${rs(a.returnsLoss)})</p>
+  <h2>This month vs last month</h2>
+  <div class="table-wrap"><table class="table"><thead><tr><th></th><th>This month</th><th>Last month</th><th>Change</th></tr></thead><tbody>
+  <tr><td data-label="">Orders</td><td data-label="This month">${cmp.thisMonth.orders}</td><td data-label="Last month">${cmp.lastMonth.orders}</td><td data-label="Change">${delta(cmp.thisMonth.orders, cmp.lastMonth.orders)}</td></tr>
+  <tr><td data-label="">Revenue (delivered)</td><td data-label="This month">${rs(cmp.thisMonth.revenue)}</td><td data-label="Last month">${rs(cmp.lastMonth.revenue)}</td><td data-label="Change">${delta(cmp.thisMonth.revenue, cmp.lastMonth.revenue)}</td></tr>
+  <tr><td data-label="">Gross profit</td><td data-label="This month">${rs(cmp.thisMonth.profit)}</td><td data-label="Last month">${rs(cmp.lastMonth.profit)}</td><td data-label="Change">${delta(cmp.thisMonth.profit, cmp.lastMonth.profit)}</td></tr>
+  </tbody></table></div>
+  <h2>Expenses by category</h2>
+  ${a.byCategory.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Category</th><th>Spent</th></tr></thead><tbody>${a.byCategory.map((c) => `<tr><td data-label="Category">${esc(c.category)}</td><td data-label="Spent">${rs(c.total)}</td></tr>`).join("")}</tbody></table></div>` : "<p>No expenses in this period.</p>"}
+  <h2>Profit per suit (delivered)</h2>
+  ${a.perSuit.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Suit</th><th>Sold</th><th>Revenue</th><th>Cost</th><th>Profit</th></tr></thead><tbody>${a.perSuit.map((p) => `<tr><td data-label="Suit">${esc(p.name)}</td><td data-label="Sold">${p.qty}</td><td data-label="Revenue">${rs(p.revenue)}</td><td data-label="Cost">${rs(p.cost)}</td><td data-label="Profit">${rs(p.profit)}</td></tr>`).join("")}</tbody></table></div>` : "<p>No delivered suits in this period yet.</p>"}
+  <h2>Khata — people's ledgers</h2>
+  <p class="fine">One ledger per person: workers (salary, advances), suppliers, customers, even your own expenses. Open a sheet to see and add entries. Balance = Given − Received: a positive balance is money <strong>to receive</strong> from that person; a negative one is money <strong>to pay</strong> them.</p>
+  ${a.khata.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Person</th><th>Type</th><th>Balance</th><th></th></tr></thead><tbody>${a.khata.map((p) => `<tr><td data-label="Person"><a href="/owner/khata/${p.id}">${esc(p.name)}</a></td><td data-label="Type">${esc(p.type)}</td><td data-label="Balance">${p.balance === 0 ? "Settled" : p.balance > 0 ? `${rs(p.balance)} — to receive` : `${rs(-p.balance)} — to pay`}</td><td data-label=""><a class="btn small ghost" href="/owner/khata/${p.id}">Open Sheet</a></td></tr>`).join("")}</tbody></table></div>` : "<p>No khata yet — add your first person below.</p>"}
+  <form method="post" action="/owner/khata" class="form inline">${F}
+    <label>Person's name <input name="name" required maxlength="80" placeholder="e.g. Imran (tailor)"></label>
+    <label>Type <select name="type"><option>Worker</option><option>Supplier</option><option>Customer</option><option>Owner</option><option>Other</option></select></label>
+    <label>Phone (optional) <input name="phone" maxlength="30"></label>
+    <button class="btn" type="submit">Add Person</button></form>
   <h2>Add an expense</h2>
   <form method="post" action="/owner/accounts/expenses" class="form inline">${F}
     <label>What for? <input name="label" required maxlength="80" placeholder="Shop rent, fabric, courier…"></label>
+    <label>Category <select name="category">${a.categories.map((c) => `<option>${esc(c)}</option>`).join("")}</select></label>
     <label>Amount (Rs) <input name="amount" type="number" min="0" required></label>
+    <label>Date <input name="date" type="date" value="${esc(a.today)}"></label>
     <button class="btn" type="submit">Add Expense</button></form>
+  <form method="post" action="/owner/accounts/categories" class="form inline">${F}
+    <label>New expense category <input name="category" maxlength="40" placeholder="e.g. Packaging"></label>
+    <button class="btn ghost" type="submit">Add Category</button></form>
   <h2>Expenses</h2>
   ${a.expenses.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Expense</th><th>Amount</th><th>Date</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>No expenses recorded for this period.</p>"}`);
+}
+
+export function expenseForm(e, categories) {
+  return shell("Edit Expense", `<h1>Edit Expense</h1>
+  <form method="post" action="/owner/accounts/expenses/${e.id}/edit" class="form" style="max-width:560px">${F}
+  <label>What for? <input name="label" required maxlength="80" value="${esc(e.label)}"></label>
+  <label>Category <select name="category">${categories.map((c) => `<option ${e.category === c ? "selected" : ""}>${esc(c)}</option>`).join("")}</select></label>
+  <label>Amount (Rs) <input name="amount" type="number" min="0" required value="${Number(e.amount) || 0}"></label>
+  <label>Date <input name="date" type="date" value="${esc(String(e.created_at).slice(0, 10))}"></label>
+  <div class="save-bar"><button class="btn" type="submit">Save Changes</button><a class="btn ghost" href="/owner/accounts">Cancel</a></div></form>`);
+}
+
+export function khataSheet(person, entries, balance) {
+  const balTxt = balance === 0 ? "Settled — nothing to receive or pay" : balance > 0 ? `${rs(balance)} — to receive from ${esc(person.name)}` : `${rs(-balance)} — to pay ${esc(person.name)}`;
+  const rows = entries.map((e) => `<tr><td data-label="Date">${esc(e.entry_date)}</td><td data-label="Note">${esc(e.note || "—")}${e.category ? `<br><span class="fine">${esc(e.category)}</span>` : ""}</td>
+  <td data-label="Given">${e.kind === "given" ? rs(e.amount) : "—"}</td><td data-label="Received">${e.kind === "received" ? rs(e.amount) : "—"}</td>
+  <td data-label="Balance">${e.runBal === 0 ? "Settled" : e.runBal > 0 ? `${rs(e.runBal)} to receive` : `${rs(-e.runBal)} to pay`}</td>
+  <td data-label="Actions"><a class="btn small ghost" href="/owner/khata/entries/${e.id}/edit">Edit</a> <form method="post" action="/owner/khata/entries/${e.id}/delete" data-confirm="Delete this khata entry?" style="display:inline">${F}<button class="btn small danger" type="submit">Delete</button></form></td></tr>`).join("");
+  return shell("Khata — " + person.name, `<p style="margin:0 0 .4rem"><a href="/owner/accounts">← Back to Accounts</a></p>
+  <h1>Khata — ${esc(person.name)}</h1>
+  <p class="fine">${esc(person.type)}${person.phone ? " · " + esc(person.phone) : ""} · Balance = Given − Received</p>
+  <div class="stats"><div class="stat"><strong>${balTxt}</strong><span>Current balance</span></div></div>
+  <h2>Add an entry</h2>
+  <form method="post" action="/owner/khata/${person.id}/entries" class="form inline">${F}
+    <label>Date <input name="date" type="date" value="${esc(new Date().toISOString().slice(0, 10))}"></label>
+    <label>Entry <select name="kind"><option value="given">Given</option><option value="received">Received</option></select></label>
+    <label>Amount (Rs) <input name="amount" type="number" min="0" required></label>
+    <label>Category <input name="category" maxlength="40" list="khata-cats" placeholder="Salary, Advance…"><datalist id="khata-cats"><option>Salary</option><option>Advance</option><option>Goods</option><option>Payment</option><option>Expense</option><option>Other</option></datalist></label>
+    <label>Note <input name="note" maxlength="120" placeholder="What was this for?"></label>
+    <button class="btn" type="submit">Add Entry</button></form>
+  <h2>Entries</h2>
+  ${entries.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Date</th><th>Note</th><th>Given</th><th>Received</th><th>Balance</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>No entries yet for this person.</p>"}
+  <form method="post" action="/owner/khata/${person.id}/delete" data-confirm="Delete this person's khata and ALL its entries? This cannot be undone." style="margin-top:1.5rem">${F}<button class="btn danger" type="submit">Delete This Khata</button></form>`);
+}
+
+export function khataEntryForm(person, e) {
+  return shell("Edit Khata Entry", `<h1>Edit Entry — ${esc(person.name)}</h1>
+  <form method="post" action="/owner/khata/entries/${e.id}/edit" class="form" style="max-width:560px">${F}
+  <label>Date <input name="date" type="date" value="${esc(e.entry_date)}"></label>
+  <label>Entry <select name="kind"><option value="given" ${e.kind === "given" ? "selected" : ""}>Given</option><option value="received" ${e.kind === "received" ? "selected" : ""}>Received</option></select></label>
+  <label>Amount (Rs) <input name="amount" type="number" min="0" required value="${Number(e.amount) || 0}"></label>
+  <label>Category <input name="category" maxlength="40" value="${esc(e.category || "")}"></label>
+  <label>Note <input name="note" maxlength="120" value="${esc(e.note || "")}"></label>
+  <div class="save-bar"><button class="btn" type="submit">Save Changes</button><a class="btn ghost" href="/owner/khata/${person.id}">Cancel</a></div></form>`);
+}
+
+export function cashbookPage(days) {
+  const rows = days.map((d) => `<tr><td data-label="Day">${esc(d.day)}</td><td data-label="Cash in">${rs(d.in)}</td><td data-label="Cash out">${rs(d.out)}</td><td data-label="Balance">${rs(d.balance)}</td></tr>`).join("");
+  return shell("Daily Cash Book", `<p style="margin:0 0 .4rem"><a href="/owner/accounts">← Back to Accounts</a></p>
+  <h1>Daily Cash Book</h1>
+  <p class="fine">Cash in = payments received on orders that day + "Received" khata entries. Cash out = expenses + "Given" khata entries. The balance is the running total across the days shown.</p>
+  ${days.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Day</th><th>Cash In</th><th>Cash Out</th><th>Balance</th></tr></thead><tbody>${rows}</tbody></table></div>` : "<p>No cash movements recorded yet.</p>"}`);
+}
+
+export function stockPage(products) {
+  const rows = products.map((p) => `<tr class="${p.stock <= 0 ? "stock-out" : p.stock <= 3 ? "stock-low" : ""}"><td data-label="Suit"><img src="${esc(p.image)}" alt="" width="44" height="44" style="object-fit:cover;border-radius:6px;vertical-align:middle" onerror="this.style.visibility='hidden'"> ${esc(p.name)}<br><span class="fine">${esc(p.gender)} · ${esc(p.category)}${p.active ? "" : " · Hidden"}</span></td>
+  <td data-label="Stock">${p.stock <= 0 ? `<strong>SOLD OUT</strong>` : p.stock <= 3 ? `<strong>${p.stock} — low</strong>` : `<strong>${p.stock}</strong>`}</td>
+  <td data-label="Quick adjust"><span style="display:inline-flex;gap:.35rem">
+    <form method="post" action="/owner/stock/${p.id}">${F}<input type="hidden" name="delta" value="1"><button class="btn small ghost" type="submit" aria-label="Add one to ${esc(p.name)}">+1</button></form>
+    <form method="post" action="/owner/stock/${p.id}">${F}<input type="hidden" name="delta" value="-1"><button class="btn small ghost" type="submit" aria-label="Remove one from ${esc(p.name)}">−1</button></form></span></td>
+  <td data-label="Set stock"><form method="post" action="/owner/stock/${p.id}" style="display:flex;gap:.35rem">${F}<input type="number" name="stock" min="0" value="${p.stock}" style="width:90px" aria-label="Set stock for ${esc(p.name)}"><button class="btn small" type="submit">Save</button></form></td>
+  <td data-label="Edit"><a class="btn small ghost" href="/owner/suits/${p.id}">Edit Suit</a></td></tr>`).join("");
+  return shell("Stock", `<h1>Stock</h1>
+  <p class="fine">Every suit's stock in one place. Changes apply immediately: a suit at 0 shows SOLD OUT on the store, and orders can never take stock below zero.</p>
+  <div class="table-wrap"><table class="table"><thead><tr><th>Suit</th><th>Stock</th><th>Quick Adjust</th><th>Set Stock</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`);
+}
+
+export function studioPage({ qualities, catalogue, designOptions }) {
+  const qRows = qualities.map((q) => `<tr><td colspan="3"><form method="post" action="/owner/studio/qualities/save" class="form inline" style="gap:.4rem">${F}<input type="hidden" name="id" value="${esc(q.id)}">
+    <label>Quality <input name="name" value="${esc(q.name)}" required maxlength="60"></label>
+    <label>Stitching (Rs) <input name="price" type="number" min="0" value="${Number(q.price) || 0}" style="width:120px"></label>
+    <button class="btn small" type="submit">Save</button></form>
+    <form method="post" action="/owner/studio/qualities/delete" data-confirm="Delete this quality option?" style="display:inline">${F}<input type="hidden" name="id" value="${esc(q.id)}"><button class="btn small danger" type="submit">Delete</button></form></td></tr>`).join("");
+  const cRows = catalogue.map((c) => `<tr><td colspan="3"><form method="post" action="/owner/studio/cloth/save" class="form inline" style="gap:.4rem">${F}<input type="hidden" name="id" value="${esc(c.id)}">
+
+    <label>Cloth <input name="name" value="${esc(c.name)}" required maxlength="60"></label>
+    <label>Colour name <input name="colour_name" value="${esc(c.colour_name || "")}" maxlength="40" style="width:110px"></label>
+    <label>Colour code <input name="colour" type="color" value="${esc(c.colour || "#888888")}"> <input name="colour_hex" value="${esc(c.colour || "")}" maxlength="9" style="width:90px" aria-label="Colour code"></label>
+    <label>Amount (Rs) <input name="amount" type="number" min="0" value="${Number(c.amount) || 0}" style="width:120px"></label>
+    <button class="btn small" type="submit">Save</button></form>
+    <form method="post" action="/owner/studio/cloth/delete" data-confirm="Remove this cloth from the catalogue?" style="display:inline">${F}<input type="hidden" name="id" value="${esc(c.id)}"><button class="btn small danger" type="submit">Delete</button></form></td></tr>`).join("");
+  return shell("Custom Studio", `<h1>Custom Studio</h1>
+  <p class="fine">Everything the Custom Designing page offers is managed here: stitching qualities, the cloth catalogue (customers only see these cloths), and the design detail options. Changes appear on the customer form immediately.</p>
+  <h2>Stitching qualities</h2>
+  <p class="fine">The amount is the stitching part of the customer's estimate (cloth + stitching).</p>
+  <div class="table-wrap"><table class="table"><tbody>${qRows}</tbody></table></div>
+  <form method="post" action="/owner/studio/qualities" class="form inline">${F}
+    <label>New quality <input name="name" required maxlength="60" placeholder="e.g. Luxury Stitching"></label>
+    <label>Stitching (Rs) <input name="price" type="number" min="0" value="0"></label>
+    <button class="btn" type="submit">Add Quality</button></form>
+  <h2 style="margin-top:2rem">Cloth catalogue</h2>
+  <p class="fine">Only cloths in this list are offered to customers — with the colour swatch from the colour code and the amount. If a customer's cloth is not here, the form lets them pick a design colour from the store theme instead.</p>
+  <div class="table-wrap"><table class="table"><tbody>${cRows}</tbody></table></div>
+  <form method="post" action="/owner/studio/cloth" class="form inline">${F}
+    <label>Cloth name <input name="name" required maxlength="60" placeholder="e.g. Egyptian Cotton"></label>
+    <label>Colour name <input name="colour_name" maxlength="40" placeholder="e.g. Sky Blue"></label>
+    <label>Colour code <input name="colour" type="color" value="#3a6ea5"></label>
+    <label>Amount (Rs) <input name="amount" type="number" min="0" value="0"></label>
+    <button class="btn" type="submit">Add Cloth</button></form>
+  <h2 style="margin-top:2rem">Design detail options</h2>
+  <p class="fine">One option per line. These appear as dropdowns on the customer form; the customer's choices arrive in the Custom Inbox.</p>
+  <form method="post" action="/owner/studio/options" class="form" style="max-width:640px">${F}
+  ${Object.entries(designOptions).map(([group, opts]) => `<label>${esc(group)} options <textarea name="group_${esc(group)}" rows="5">${esc(opts.join("\n"))}</textarea></label>`).join("")}
+  <div class="save-bar"><button class="btn" type="submit">Save Options</button></div></form>`);
 }
 
 export function analyticsPage(a) {
@@ -458,6 +659,16 @@ export function analyticsPage(a) {
   : `<div class="empty-note"><h3>No visits in this period</h3><p>Share your store link and visits will appear here.</p></div>`}
   <h2>Top suits (by orders)</h2>
   ${a.top.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Suit</th><th>Ordered</th></tr></thead><tbody>${a.top.map((t) => `<tr><td data-label="Suit">${esc(t.name)}</td><td data-label="Ordered">${t.qty}</td></tr>`).join("")}</tbody></table></div>` : "<p>No orders yet.</p>"}
+  <div class="stats" style="margin-top:1.2rem">
+    <div class="stat"><strong>${a.bestSeller ? `${esc(a.bestSeller.name)} (${a.bestSeller.qty} sold)` : "—"}</strong><span>Best-selling suit</span></div>
+    <div class="stat"><strong>${a.mostReturned ? `${esc(a.mostReturned.name)} (${a.mostReturned.qty} returned)` : "—"}</strong><span>Most-returned suit</span></div>
+    <div class="stat"><strong>${a.mostViewed && a.mostViewed.length ? `${esc(a.mostViewed[0].name)} (${a.mostViewed[0].views} views)` : "—"}</strong><span>Most-viewed suit</span></div>
+  </div>
+  <h2>Most-viewed suits</h2>
+  <p class="fine">Suit pages customers open most — views are recorded every time a suit's page is opened.</p>
+  ${a.mostViewed && a.mostViewed.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Suit</th><th>Views</th></tr></thead><tbody>${a.mostViewed.map((t) => `<tr><td data-label="Suit">${esc(t.name)}</td><td data-label="Views">${t.views}</td></tr>`).join("")}</tbody></table></div>` : "<p>No suit page views recorded yet.</p>"}
+  <h2>Most-returned suits</h2>
+  ${a.returnedTop && a.returnedTop.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Suit</th><th>Returned</th></tr></thead><tbody>${a.returnedTop.map((t) => `<tr><td data-label="Suit">${esc(t.name)}</td><td data-label="Returned">${t.qty}</td></tr>`).join("")}</tbody></table></div>` : "<p>No returns recorded — good news.</p>"}
   <h2>Searched but not found</h2>
   <p class="fine">Words customers typed in the suit search that matched nothing — stock these, or name a suit so it matches.</p>
   ${a.misses.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Search</th><th>Times</th></tr></thead><tbody>${a.misses.map((m) => `<tr><td data-label="Search">${esc(m.term)}</td><td data-label="Times">${m.n}</td></tr>`).join("")}</tbody></table></div>` : "<p>Nothing yet — every search has found a suit.</p>"}
@@ -580,7 +791,7 @@ export function whatsappPage(s, { cloudOn, lockouts = [], testNote = "" }) {
   <label><input type="checkbox" name="wa_2fa" value="1" ${s.wa_2fa !== "0" ? "checked" : ""} style="min-height:0;width:20px;height:20px"> Two-factor login ON</label>
   <button class="btn" type="submit">Save Security Setting</button></form>
   <ul class="checklist">
-    <li>🔒 Password: set by the OWNER_PASSWORD environment variable on your hosting — it cannot be changed from this panel, so nobody who reaches the panel can lock you out.</li>
+    <li>🔒 Password: set by the OWNER_PASSWORD environment variable on your hosting. If you forget it, use the "Forgot password?" link on the login page — a code is sent to your main number above and you set a new password, which then works instead of the hosting one. (Changing OWNER_PASSWORD on the hosting always works too.)</li>
     <li>🔑 Login codes expire in 10 minutes; 5 wrong codes end the attempt; 5 wrong passwords lock the IP for 10 minutes.</li>
     <li>🛡 Every page is served with security headers (no framing by other sites, no content sniffing, strict referrer policy and a content security policy), forms are protected with CSRF tokens, and the panel is blocked from search engines.</li>
   </ul>
@@ -605,12 +816,25 @@ export function socialPage(s) {
   <p>Automatic posting of new suits to Facebook/Instagram needs (1) this store live on its public website address and (2) Meta's approval of a Facebook app connected to your Page. That approval is Meta's process, not something this file can switch on by itself. Your preference above is saved, so once your store is public and the Meta app is approved, auto-posting can be connected without changing anything here.</p>`);
 }
 
-export function backupPage() {
+export function backupPage(s = {}, note = "") {
+  const pwSaved = Boolean(String(s.backup_app_password || "").trim());
   return shell("Backup", `<h1>Backup</h1>
-  <p>Download a full copy of your store's database — suits, orders, custom requests, articles, settings, accounts and analytics — as one file, or a readable JSON export of every table.</p>
+  <p>Download a full copy of your store's database — suits, orders, custom requests, articles, settings, accounts, khata and analytics — as one file, or a readable JSON export of every table.</p>
   <p><a class="btn" href="/owner/backup/download">Download database backup (.db)</a></p>
   <p><a class="btn ghost" href="/owner/backup/export.json">Download data export (.json)</a></p>
   <p class="fine">Keep the backup somewhere safe (your email or a USB). Product photos live in the <code>public/images</code> and <code>public/uploads</code> folders of the store — copy those folders too for a complete backup.</p>
+  <h2>Automatic backup to Gmail</h2>
+  ${note ? `<p class="ok-note">${esc(note)}</p>` : ""}
+  <p>Status: <strong>${s.backup_on === "1" ? "ON" : "OFF"}</strong>${s.backup_gmail ? ` · sends to <strong>${esc(s.backup_gmail)}</strong>` : ""} · ${esc(s.backup_freq === "daily" ? "Daily" : "Weekly")}${s.backup_last_sent ? ` · Last sent: ${esc(String(s.backup_last_sent).slice(0, 16).replace("T", " "))}` : " · Never sent yet"}${s.backup_last_status ? `<br><span class="fine">Last result: ${esc(s.backup_last_status)}</span>` : ""}</p>
+  <p class="fine">The store emails itself a backup file on schedule — you do nothing. It needs a Gmail <strong>App Password</strong> (not your normal Gmail password): in your Google account turn on <strong>2-Step Verification</strong>, then open <strong>Security → App passwords</strong>, create one for "Darzi Store" and paste the 16-letter code below. The code is stored only in this store's own database and is never shown again after saving.</p>
+  <form method="post" action="/owner/backup/gmail" class="form" style="max-width:640px" data-warn>${F}
+  <label>Your Gmail address <input name="backup_gmail" type="email" value="${esc(s.backup_gmail || "")}" placeholder="yourname@gmail.com" autocomplete="email"></label>
+  <label>Gmail App Password ${pwSaved ? `<span class="fine">(saved — leave empty to keep it, or type a new one to replace it)</span>` : ""} <input name="backup_app_password" type="password" autocomplete="new-password" placeholder="${pwSaved ? "••••••••••••••••" : "16-letter app password"}"></label>
+  <label>How often <select name="backup_freq"><option value="daily" ${s.backup_freq === "daily" ? "selected" : ""}>Daily</option><option value="weekly" ${s.backup_freq !== "daily" ? "selected" : ""}>Weekly</option></select></label>
+  <label><input type="checkbox" name="backup_on" value="1" ${s.backup_on === "1" ? "checked" : ""} style="min-height:0;width:20px;height:20px"> Automatic Gmail backup ON</label>
+  <div class="save-bar"><button class="btn" type="submit">Save Backup Settings</button></div></form>
+  <form method="post" action="/owner/backup/gmail/send" style="margin-top:.8rem">${F}<button class="btn ghost" type="submit">Send Backup Now (test)</button></form>
+  <p class="fine">The test button sends one backup immediately with the settings saved above, so you can see it arrive in your Gmail before relying on the schedule. If sending fails, the honest reason is shown — nothing is ever marked as sent when it was not.</p>
   <h2>Restore</h2>
   <p>Restoring is deliberately <strong>not</strong> a one-click button in this panel: uploading the wrong file would overwrite your live store. To restore, stop the store, replace <code>data/store.db</code> with your backup file (keep a copy of the current one first), and start the store again — the steps are in DEPLOY-GUIDE.md. The store never accepts a restore file silently.</p>`);
 }

@@ -1,4 +1,4 @@
-import { db, setSetting, slugify } from "./db.js";
+import { db, setSetting, slugify, DEFAULT_QUALITIES, DEFAULT_CLOTH_CATALOGUE, DEFAULT_DESIGN_OPTIONS, DEFAULT_EXPENSE_CATEGORIES } from "./db.js";
 
 // Starter catalogue wired to the store's own photo files in /public/images.
 // The owner can edit, hide or delete every item from the Owner Panel and
@@ -180,6 +180,14 @@ const DEFAULT_SETTINGS = {
   pay_easypaisa_enabled: "0", pay_easypaisa_title: "", pay_easypaisa_number: "",
   pay_card_provider: "", pay_card_merchant_id: "", pay_card_api_key: "", pay_card_secret: "",
   wa_orders_number: "", wa_support_number: "", wa_cloud_phone_id: "", wa_cloud_token: "",
+  // (v9) Custom Studio lists (JSON, editable in Owner Panel → Custom Studio)
+  // and automatic Gmail backup settings.
+  custom_qualities: JSON.stringify(DEFAULT_QUALITIES),
+  cloth_catalogue: JSON.stringify(DEFAULT_CLOTH_CATALOGUE),
+  design_options: JSON.stringify(DEFAULT_DESIGN_OPTIONS),
+  expense_categories: JSON.stringify(DEFAULT_EXPENSE_CATEGORIES),
+  backup_gmail: "", backup_app_password: "", backup_freq: "weekly", backup_on: "0",
+  backup_last_sent: "", backup_last_status: "",
   svc_cod: "1", svc_card: "1", svc_bank: "1", svc_jazzcash: "1", svc_easypaisa: "1",
   svc_wa_float: "1", svc_newsletter: "1", svc_reviews: "1", svc_custom: "1", svc_ready_order: "1",
   seo_article_slug: SEO_ARTICLE.slug,

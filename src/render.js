@@ -1,4 +1,5 @@
 import { waNumber } from "./whatsapp.js";
+import { MEASUREMENT_FIELDS } from "./db.js";
 
 // Server-side rendering per the Interface & Styling Specification:
 // semantic HTML, spec header/drawer/bottom-nav, spec product cards,
@@ -301,13 +302,26 @@ export function stockHtml(p) {
 }
 const FALLBACK_IMG = "/images/suit-navy.svg";
 const BAG_SVG = `<svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8h14l-1.2 12.2a1.5 1.5 0 0 1-1.5 1.3H7.7a1.5 1.5 0 0 1-1.5-1.3L5 8Z"/><path d="M8.5 10V6.5a3.5 3.5 0 0 1 7 0V10"/><path d="M12 13v6M9 16h6" stroke-width="1.5"/></svg>`;
-export function productCard(p, { reviews = true } = {}) {
+// (v9) All photos of a ready design: the main image plus up to 2 extras.
+export function designImages(d) {
+  let extras = [];
+  try { extras = JSON.parse(d.images || "[]"); if (!Array.isArray(extras)) extras = []; } catch { extras = []; }
+  return [d.image, ...extras.map((u) => String(u || "").trim()).filter(Boolean)].filter(Boolean).slice(0, 3);
+}
+// Small thumbnail strip for a design's extra photos (used on design cards).
+export function designThumbs(d) {
+  const imgs = designImages(d);
+  if (imgs.length < 2) return "";
+  return `<div class="design-thumbs">${imgs.map((u) => `<img src="${esc(u)}" alt="${esc(d.name)} — another view" loading="lazy" width="54" height="54">`).join("")}</div>`;
+}
+
+export function productCard(p, { reviews = true, cls = "" } = {}) {
   const sold = p.stock <= 0;
   const onSale = p.sale_price > 0 && p.sale_price < p.price;
   const tag = sold ? `<span class="jtag sold">Sold Out</span>` : onSale ? `<span class="jtag sale">Sale</span>` : p._new ? `<span class="jtag">New In</span>` : "";
   const sizeList = String(p.sizes || "M").split(",").map((x) => x.trim()).filter(Boolean);
   const quick = sold ? "" : `<a class="quick-add" href="/product/${esc(p.slug)}" data-quick="${p.id}" data-sizes="${sizeList.length}" data-size="${esc(sizeList[0] || "M")}" data-slug="${esc(p.slug)}" aria-label="Quick add ${esc(p.name)} to bag" title="Quick add">${BAG_SVG}</a>`;
-  return `<article class="card${sold ? " soldout-card" : ""}" data-name="${esc(p.name.toLowerCase())}" data-category="${esc(p.category)}" data-colour="${esc(p.colour)}" data-price="${effPrice(p)}" data-rating="${p.rating}">
+  return `<article class="card${sold ? " soldout-card" : ""}${cls ? " " + cls : ""}" data-name="${esc(p.name.toLowerCase())}" data-category="${esc(p.category)}" data-colour="${esc(p.colour)}" data-price="${effPrice(p)}" data-rating="${p.rating}">
   <a class="card-img" href="/product/${esc(p.slug)}"><img src="${esc(p.image)}" alt="${esc(p.name)}" loading="lazy" width="600" height="800" onerror="this.onerror=null;this.src='${FALLBACK_IMG}'"></a>
   ${tag}
   <button class="wish-btn" type="button" data-wish="${p.id}" aria-label="Save ${esc(p.name)} to wishlist">♥</button>
@@ -415,7 +429,7 @@ ${tiles.length ? `<section class="section cat-section"><div class="wrap">
 </div></section>` : ""}
 <section id="shop" class="section" style="padding-top:1rem"><div class="wrap">
   <div class="section-head"><h2 class="home-h2">New Arrivals</h2><a class="view-all" href="/search">See All</a></div>
-  ${featured.length ? `<div class="grid">${featured.map((p) => productCard(p, { reviews: svcOn(s, "reviews") })).join("")}</div>` : `<div class="empty-note"><h2>Coming soon</h2><p>Our first suits are being stitched. Please check back shortly.</p></div>`}
+  ${featured.length ? `<div class="grid">${featured.map((p, i) => productCard(p, { reviews: svcOn(s, "reviews"), cls: i >= 4 ? "m-extra" : "" })).join("")}</div>` : `<div class="empty-note"><h2>Coming soon</h2><p>Our first suits are being stitched. Please check back shortly.</p></div>`}
 </div></section>
 ${pageOn(s, "designer") ? `<section class="promo-banner">
   <img src="/images/designer-design.webp" alt="A designer design from ${esc(s.store_name)}" loading="lazy" width="1600" height="700">
@@ -428,7 +442,7 @@ ${pageOn(s, "designer") ? `<section class="promo-banner">
 </section>` : ""}
 <section class="section"><div class="wrap">
   <div class="section-head"><h2 class="home-h2">Trending</h2><a class="view-all" href="/search">See All</a></div>
-  ${trending.length ? `<div class="grid">${trending.map((p) => productCard(p, { reviews: svcOn(s, "reviews") })).join("")}</div>` : `<div class="empty-note"><h2>Coming soon</h2><p>Our most-loved suits will appear here as soon as the first suits are added to the store.</p></div>`}
+  ${trending.length ? `<div class="grid">${trending.map((p, i) => productCard(p, { reviews: svcOn(s, "reviews"), cls: i >= 4 ? "m-extra" : "" })).join("")}</div>` : `<div class="empty-note"><h2>Coming soon</h2><p>Our most-loved suits will appear here as soon as the first suits are added to the store.</p></div>`}
 </div></section>
 ${pageOn(s, "custom") ? `<section class="section section-warm" style="padding-top:3rem;padding-bottom:3rem"><div class="wrap">
   <div class="split-banner">
@@ -449,7 +463,7 @@ ${pageOn(s, "custom") ? `<section class="section section-warm" style="padding-to
   ${s.email ? `<p class="studio-contact">${esc(s.email)}</p>` : ""}
   ${s.address ? `<p class="studio-line">${esc(s.address)}</p>` : ""}
 </div></section>
-${seoArticle ? `<section class="section section-soft" style="padding-top:2.5rem"><div class="wrap">${articleBodyHtml(seoArticle)}${s.adsense_code ? `<div class="ad-slot" role="complementary" aria-label="Advertisement">Advertisement</div>` : ""}<p><a href="/articles/${esc(seoArticle.slug)}">Read this guide on its own page →</a></p></div></section>` : ""}`;
+${seoArticle ? `<section class="section section-soft" style="padding-top:2.5rem"><div class="wrap"><div class="seo-wrap" id="seo-wrap">${articleBodyHtml(seoArticle)}</div><p class="seo-more-row"><button class="btn ghost seo-more" id="seo-more" type="button" aria-expanded="false">Read more</button></p>${s.adsense_code ? `<div class="ad-slot" role="complementary" aria-label="Advertisement">Advertisement</div>` : ""}<p><a href="/articles/${esc(seoArticle.slug)}">Read this guide on its own page →</a></p></div></section>` : ""}`;
   const faq = [
     ["Does Darzi & Co deliver all over Pakistan?", "Yes. Orders are delivered across Pakistan, usually within 2–4 working days. Some suits carry free delivery, and every product page states clearly whether delivery is free or what the delivery charge is."],
     ["Is cash on delivery available?", "Yes, cash on delivery is available, so you pay only when your suit reaches your doorstep."],
@@ -508,7 +522,7 @@ export function designerPage(s, designs, siteUrl) {
   <div class="coll-body">
   ${designs.length ? `<div class="grid">${designs.map((d) => `<article class="card">
     <a class="card-img" href="/custom?design=${d.id}"><img src="${esc(d.image)}" alt="${esc(d.name)}" loading="lazy" width="600" height="630" onerror="this.onerror=null;this.src='${FALLBACK_IMG}'"></a>
-    <div class="card-body"><p class="card-cat">Designer Design</p><h3>${esc(d.name)}</h3>
+    <div class="card-body"><p class="card-cat">Designer Design</p><h3>${esc(d.name)}</h3>${designThumbs(d)}
     <p>${esc(d.description)}</p>
     <p class="price-row"><span class="price">${pkr(d.price)}</span></p>
     <p class="delivery free">FREE delivery on designer orders</p>
@@ -639,32 +653,56 @@ export function sizeGuidePage(s, siteUrl) {
   return layout(s, { title: "Size Guide", path: "/size-guide", body: `<div class="wrap">${crumbs([["/", "Home"], ["/size-guide", "Size Guide"]])}<div class="page-head"><h1>Size Guide</h1></div><div class="section" style="padding:.6rem 0 3.5rem"><div class="prose">${inner}</div></div></div>`, siteUrl });
 }
 
-export function customPage(s, designs, chosenDesign, siteUrl) {
+export function customPage(s, designs, chosenDesign, siteUrl, studio = {}) {
+  const qualities = studio.qualities || [];
+  const catalogue = studio.catalogue || [];
+  const designOptions = studio.designOptions || {};
+  const detailField = (g) => "detail_" + g.toLowerCase().replace(/[^a-z0-9]+/g, "_");
   const body = `
 <div class="wrap">${crumbs([["/", "Home"], ["/custom", "Custom Designing"]])}
 <div class="page-head"><h1>Custom Designing</h1>
 <p>Design your suit in the Self-Made Design Studio, or pick one of our ready designs below. Your design and measurements go straight to our tailoring inbox, and we confirm fabric and price with you before stitching.</p></div>
-${chosenDesign ? `<div class="chosen-design"><img src="${esc(chosenDesign.image)}" alt="${esc(chosenDesign.name)}" width="120" height="120"><div><strong>You are ordering this ready design:</strong> ${esc(chosenDesign.name)} — from ${pkr(chosenDesign.price)}<br><span class="fine">It is already selected in the form below and stays selected until you change it. Add your measurements and send — we stitch it for you.</span></div></div>` : ""}
+${chosenDesign ? `<div class="chosen-design"><img src="${esc(chosenDesign.image)}" alt="${esc(chosenDesign.name)}" width="120" height="120"><div><strong>You are ordering this ready design:</strong> ${esc(chosenDesign.name)} — from ${pkr(chosenDesign.price)}<br><span class="fine">It is already selected in the form below and stays selected until you change it. Add your measurements and send — we stitch it for you.</span>${designThumbs(chosenDesign)}</div></div>` : ""}
 ${svcOn(s, "custom") ? "" : `<div class="empty-note" style="margin-top:1.2rem"><h2>Custom orders are paused</h2><p>Our tailoring studio is not taking new custom requests right now. Please browse the ready-to-wear collections, or message us on WhatsApp about a future order.</p></div>`}
 <div class="custom-grid" style="margin-top:1.2rem">
-  <form method="post" action="/custom" class="form" enctype="multipart/form-data" style="max-width:none">${F}
+  <form method="post" action="/custom" class="form" enctype="multipart/form-data" style="max-width:none" id="custom-form">${F}
   ${svcOn(s, "custom") ? "" : `<fieldset disabled style="border:0;padding:0;margin:0;min-width:0">`}
     ${chosenDesign ? `<input type="hidden" name="design_id" value="${chosenDesign.id}">` : ""}
     <label>Your name <input name="name" required maxlength="80" autocomplete="name"></label>
     <label>Phone <input name="phone" required maxlength="30" inputmode="tel" autocomplete="tel" placeholder="03XXXXXXXXX"></label>
     <label>Email (optional) <input name="email" type="email" maxlength="80" autocomplete="email"></label>
-    <label>Fabric <select name="fabric"><option>Premium Wool Blend</option><option>Cotton</option><option>Linen</option><option>Velvet</option><option>Wash &amp; Wear</option></select></label>
+    <h3 style="font-family:Manrope,sans-serif;font-size:17px;margin:.4rem 0 0">Choose your cloth</h3>
+    <p class="fine" style="margin:.2rem 0 .5rem">These are the cloths we currently have in the studio, with their prices. Pick one — or, if your cloth is not listed, choose the theme option and pick your design colour below instead.</p>
+    <div class="cloth-list" role="radiogroup" aria-label="Cloth">
+    ${catalogue.map((c, i) => `<label class="cloth-opt"><input type="radio" name="cloth_choice" value="${esc(c.id)}" data-amount="${Number(c.amount) || 0}" ${i === 0 ? "checked" : ""}><span class="swatch lg" style="background:${esc(c.colour)}"></span><span class="cloth-name">${esc(c.name)}${c.colour_name ? ` — ${esc(c.colour_name)}` : ""}</span><span class="cloth-amt">${pkr(c.amount)}</span></label>`).join("")}
+    <label class="cloth-opt"><input type="radio" name="cloth_choice" value="theme" data-amount="0"><span class="swatch lg theme"></span><span class="cloth-name">My cloth is not listed — choose a colour from our theme</span><span class="cloth-amt">Price on confirmation</span></label>
+    </div>
+    <label>Stitching quality <select name="quality" id="c-quality">${qualities.map((q) => `<option value="${esc(q.name)}" data-price="${Number(q.price) || 0}">${esc(q.name)} — ${pkr(q.price)}</option>`).join("")}</select></label>
     <label>Style <select name="style"><option>2-Piece</option><option>3-Piece</option><option>Sherwani</option><option>Prince Coat</option><option>Waistcoat Only</option>${chosenDesign ? `<option selected>Ready Design: ${esc(chosenDesign.name)}</option>` : ""}</select></label>
+    ${Object.entries(designOptions).map(([group, opts]) => `<label>${esc(group)} <select name="${detailField(group)}"><option value="">No preference</option>${opts.map((o) => `<option>${esc(o)}</option>`).join("")}</select></label>`).join("")}
+    <div class="estimate-box" id="estimate-box" aria-live="polite">
+      <p class="est-row"><span>Cloth</span><strong id="est-cloth">${catalogue.length ? pkr(catalogue[0].amount) : pkr(0)}</strong></p>
+      <p class="est-row"><span>Stitching</span><strong id="est-stitch">${qualities.length ? pkr(qualities[0].price) : pkr(0)}</strong></p>
+      <p class="est-row total"><span>Estimated total</span><strong id="est-total">${pkr((Number(catalogue[0]?.amount) || 0) + (Number(qualities[0]?.price) || 0))}</strong></p>
+      <p class="fine" id="est-note" style="margin:.3rem 0 0">Estimate only — we confirm the final price with you before stitching.</p>
+    </div>
     <h3 style="font-family:Manrope,sans-serif;font-size:17px;margin:.4rem 0 0">Self-Made Design Studio</h3>
-    <label>Suit colour <input type="color" id="d-colour" name="colour" value="#0f5132"></label>
+    <label>Design colour (from our theme — used when your cloth is not listed above) <input type="color" id="d-colour" name="colour" value="#0f5132"></label>
     <label>Colour depth (opacity) <input type="range" id="d-opacity" name="opacity" min="20" max="100" value="100"> <span id="d-opacity-val">100%</span></label>
-    <label>Measurements (chest, waist, hips, shoulder, sleeve, kurta length, shalwar/trouser length) <textarea name="measurements" maxlength="300" placeholder="Chest 40, Waist 34, Shoulder 18, Sleeve 25, Length 42"></textarea></label>
-    <label>Upload a sketch or reference photo (optional) <input type="file" name="photo" accept="image/*"></label>
+    <h3 style="font-family:Manrope,sans-serif;font-size:17px;margin:.4rem 0 0">Your measurements (inches)</h3>
+    <div class="measure-grid">
+    ${MEASUREMENT_FIELDS.map(([key, label]) => `<label>${label} <input name="m_${key}" inputmode="decimal" maxlength="10" placeholder="—"></label>`).join("")}
+    </div>
+    <label>Anything else about size or fit (optional) <textarea name="measurements" maxlength="300" placeholder="e.g. I prefer a loose fit around the waist"></textarea></label>
+    <label>Reference photo 1 (optional) <input type="file" name="photo" accept="image/*"></label>
+    <label>Reference photo 2 (optional) <input type="file" name="photo2" accept="image/*"></label>
+    <label>Reference photo 3 (optional) <input type="file" name="photo3" accept="image/*"></label>
     <label>Notes <textarea name="notes" maxlength="500"></textarea></label>
     <p style="margin:0"><button class="btn" type="submit">${chosenDesign ? "Order This Design" : "Send Custom Request"}</button>
     <button class="btn ghost" type="button" id="d-reset">Reset Design</button></p>
   ${svcOn(s, "custom") ? "" : `</fieldset>`}
   </form>
+  <script>window.CUSTOMCFG=${JSON.stringify({ cloths: Object.fromEntries(catalogue.map((c) => [c.id, Number(c.amount) || 0])), qualities: Object.fromEntries(qualities.map((q) => [q.name, Number(q.price) || 0])) }).replace(/</g, "\\u003c")};</script>
   <div class="preview-box"><h3 style="font-family:Manrope,sans-serif;font-size:17px">Live Preview</h3>
     <svg id="d-preview" viewBox="0 0 200 240" role="img" aria-label="Suit preview"><g id="d-suit"><path d="M70 30 L40 45 L30 110 L52 115 L58 70 L58 210 L88 210 L92 120 L96 210 L126 210 L126 70 L132 115 L154 110 L144 45 L114 30 L92 55 Z" fill="#0f5132"/><path d="M84 32 L92 55 L100 32 L92 44 Z" fill="#ffffff"/><path d="M88 48 L92 52 L96 48 L94 70 L92 76 L90 70 Z" fill="#c9a227"/></g></svg>
     <p id="d-summary" class="fine">Colour #0f5132 · 100%</p>
@@ -675,7 +713,7 @@ ${svcOn(s, "custom") ? "" : `<div class="empty-note" style="margin-top:1.2rem"><
 <p>Prefer a design our team has already created? Pick one and order it made for your measurements.</p>
 ${designs.length ? `<div class="grid" style="margin-top:1.2rem">${designs.map((d) => `<article class="card">
   <a class="card-img" href="/custom?design=${d.id}"><img src="${esc(d.image)}" alt="${esc(d.name)}" loading="lazy" width="600" height="630" onerror="this.onerror=null;this.src='${FALLBACK_IMG}'"></a>
-  <div class="card-body"><p class="card-cat">Ready Design</p><h3>${esc(d.name)}</h3><p>${esc(d.description)}</p>
+  <div class="card-body"><p class="card-cat">Ready Design</p><h3>${esc(d.name)}</h3>${designThumbs(d)}<p>${esc(d.description)}</p>
   <p class="price-row"><span class="price">${pkr(d.price)}</span></p>
   ${svcOn(s, "ready_order") ? `<div class="card-actions"><a class="btn small" href="/custom?design=${d.id}">Order This Design</a></div>` : ""}</div></article>`).join("")}</div>`
   : `<div class="empty-note"><h2>Coming soon</h2><p>Ready designs will appear here as soon as they are added from the Owner Panel.</p></div>`}
@@ -684,7 +722,7 @@ ${chosenDesign ? `<script>try{localStorage.setItem("dz-design","${chosenDesign.i
   return layout(s, { title: "Custom Designing", description: "Design your own custom suit with a live preview — colour picker, opacity and measurements — or order one of our ready designs.", path: "/custom", body, siteUrl, waText: `Hello ${s.store_name}, I want to ask about a custom design.` });
 }
 
-export function articleBodyHtml(a) {
+export function articleBodyHtml(a, titleTag = "h2") {
   const out = [];
   for (const block of String(a.body || "").split(/\n{2,}/)) {
     const t = block.trim();
@@ -699,7 +737,7 @@ export function articleBodyHtml(a) {
     }
     out.push(`<p>${lines.map((l) => esc(l).replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")).join("<br>")}</p>`);
   }
-  return `<article class="seo-article" itemscope itemtype="https://schema.org/Article"><h2 itemprop="headline">${esc(a.title)}</h2>${out.join("")}</article>`;
+  return `<article class="seo-article" itemscope itemtype="https://schema.org/Article"><${titleTag} itemprop="headline">${esc(a.title)}</${titleTag}>${out.join("")}</article>`;
 }
 const readMins = (a) => Math.max(1, Math.round(String(a.body || "").split(/\s+/).length / 200));
 const articleCover = (a) => {
@@ -727,7 +765,7 @@ export function articlePage(s, a, related = [], siteUrl) {
   const shareUrl = (siteUrl || "") + "/articles/" + a.slug;
   const body = `<div class="wrap">${crumbs([["/", "Home"], ["/articles", "Articles"], ["/articles/" + a.slug, a.title]])}
   <div class="section" style="padding:1.4rem 0 3rem"><p class="article-meta">By ${esc(s.store_name)} · ${esc(String(a.created_at).slice(0, 10))} · ${readMins(a)} min read</p>
-  ${toc}${articleBodyHtml(a)}
+  ${toc}${articleBodyHtml(a, "h1")}
   ${s.adsense_code ? `<div class="ad-slot" role="complementary" aria-label="Advertisement">Advertisement</div>` : ""}
   <p class="share">Share this guide:
     <a href="https://www.facebook.com/sharer/sharer.php?u=${encodeURIComponent(shareUrl)}" target="_blank" rel="noopener">Facebook</a> ·

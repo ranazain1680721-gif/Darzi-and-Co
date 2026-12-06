@@ -81,6 +81,20 @@ CREATE TABLE IF NOT EXISTS order_alerts (
   order_code TEXT NOT NULL DEFAULT '', message TEXT NOT NULL DEFAULT '',
   sent INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+-- (v9) Individual khata: one ledger per person (worker, supplier, customer,
+-- the owner himself). Entries are Given / Received with a running balance.
+CREATE TABLE IF NOT EXISTS persons (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'Other',
+  phone TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS khata_entries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  person_id INTEGER NOT NULL, entry_date TEXT NOT NULL DEFAULT (date('now')),
+  kind TEXT NOT NULL DEFAULT 'given', amount INTEGER NOT NULL DEFAULT 0,
+  note TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
 `);
 
 // Light migrations for databases created by older versions of this store.
@@ -114,6 +128,26 @@ db.exec(`CREATE TABLE IF NOT EXISTS subscribers (
   email TEXT UNIQUE NOT NULL DEFAULT '',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );`);
+// (v9) Light migrations: delivery cost actually paid to the courier (asked
+// when an order is marked Delivered; a loss if the order is returned),
+// partial payments on orders, expense categories, ready-design extra photos
+// and the richer custom-request fields (cloth catalogue choice, structured
+// measurements, design detail options, up to 3 reference photos).
+if (!ocols.includes("delivery_cost")) db.exec("ALTER TABLE orders ADD COLUMN delivery_cost INTEGER NOT NULL DEFAULT 0");
+if (!ocols.includes("amount_received")) db.exec("ALTER TABLE orders ADD COLUMN amount_received INTEGER NOT NULL DEFAULT 0");
+const ecols = db.prepare("PRAGMA table_info(expenses)").all().map((c) => c.name);
+if (!ecols.includes("category")) db.exec("ALTER TABLE expenses ADD COLUMN category TEXT NOT NULL DEFAULT 'Other'");
+const rcols = db.prepare("PRAGMA table_info(ready_designs)").all().map((c) => c.name);
+if (!rcols.includes("images")) db.exec("ALTER TABLE ready_designs ADD COLUMN images TEXT NOT NULL DEFAULT ''");
+for (const [name, ddl] of [
+  ["cloth_name", "ALTER TABLE custom_requests ADD COLUMN cloth_name TEXT NOT NULL DEFAULT ''"],
+  ["cloth_colour", "ALTER TABLE custom_requests ADD COLUMN cloth_colour TEXT NOT NULL DEFAULT ''"],
+  ["quality_name", "ALTER TABLE custom_requests ADD COLUMN quality_name TEXT NOT NULL DEFAULT ''"],
+  ["estimate", "ALTER TABLE custom_requests ADD COLUMN estimate INTEGER NOT NULL DEFAULT 0"],
+  ["details", "ALTER TABLE custom_requests ADD COLUMN details TEXT NOT NULL DEFAULT ''"],
+  ["measurements_json", "ALTER TABLE custom_requests ADD COLUMN measurements_json TEXT NOT NULL DEFAULT ''"],
+  ["reference_images", "ALTER TABLE custom_requests ADD COLUMN reference_images TEXT NOT NULL DEFAULT ''"],
+]) if (!ccols.includes(name)) db.exec(ddl);
 
 export function getSettings() {
   const out = {};
@@ -126,3 +160,44 @@ export function setSetting(key, value) {
 }
 export const slugify = (s) =>
   String(s).toLowerCase().trim().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "item";
+
+// (v9) Owner-managed lists live as JSON in the settings table so the panel
+// can edit them without code changes. These defaults apply on fresh stores
+// (seed writes them) AND on older databases where the keys do not exist yet.
+export const DEFAULT_QUALITIES = [
+  { id: "q-standard", name: "Standard Stitching", price: 3000 },
+  { id: "q-premium", name: "Premium Stitching", price: 5500 },
+  { id: "q-handwork", name: "Hand-Work / Bridal Stitching", price: 12000 },
+];
+export const DEFAULT_CLOTH_CATALOGUE = [
+  { id: "c-navy-wool", name: "Classic Wool Blend", colour_name: "Navy", colour: "#1f2a44", amount: 8500 },
+  { id: "c-white-cotton", name: "Premium Cotton", colour_name: "White", colour: "#f2f2f2", amount: 4500 },
+  { id: "c-maroon-velvet", name: "Velvet", colour_name: "Maroon", colour: "#6d071a", amount: 12000 },
+  { id: "c-beige-ww", name: "Wash & Wear", colour_name: "Beige", colour: "#d6c7a8", amount: 3800 },
+];
+export const DEFAULT_DESIGN_OPTIONS = {
+  "Neckline": ["Round Neck", "V-Neck", "Band Collar", "Notch Lapel", "Shawl Collar"],
+  "Sleeve Style": ["Full Sleeve", "Half Sleeve", "Cuffed Sleeve", "Sleeveless (Waistcoat)"],
+  "Button Type": ["Plastic Buttons", "Metal Buttons", "Fabric-Covered Buttons", "Wooden Buttons"],
+};
+export const DEFAULT_EXPENSE_CATEGORIES = ["Stitching", "Fabric", "Courier", "Rent", "Utilities", "Advertising", "Other"];
+export const MEASUREMENT_FIELDS = [
+  ["chest", "Chest"], ["shoulder", "Shoulder"], ["sleeve", "Sleeve Length"],
+  ["shirt_length", "Shirt Length"], ["waist", "Waist"], ["hip", "Hip"],
+  ["trouser_length", "Trouser Length"], ["neck", "Neck"],
+];
+
+// Read a JSON list setting; fall back to the default when missing/invalid.
+export function listSetting(s, key, fallback) {
+  try {
+    const v = JSON.parse((s && s[key]) || "");
+    return Array.isArray(v) && v.length ? v : fallback;
+  } catch { return fallback; }
+}
+// Read a JSON object setting (e.g. design option groups).
+export function objSetting(s, key, fallback) {
+  try {
+    const v = JSON.parse((s && s[key]) || "");
+    return v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length ? v : fallback;
+  } catch { return fallback; }
+}

@@ -436,6 +436,41 @@ if (cd) {
   tick();
 }
 
+/* ---------- (v9) Custom estimate + SEO read-more ---------- */
+const customForm = document.getElementById("custom-form");
+if (customForm) {
+  // Live estimate: cloth amount (panel-managed catalogue) + stitching
+  // amount (chosen quality). Theme-colour fallback counts no cloth amount.
+  const cfg = window.CUSTOMCFG || { cloths: {}, qualities: {} };
+  const box = document.getElementById("estimate-box");
+  const elCloth = document.getElementById("est-cloth");
+  const elStitch = document.getElementById("est-stitch");
+  const elTotal = document.getElementById("est-total");
+  const elNote = document.getElementById("est-note");
+  const qSel = customForm.querySelector('select[name="quality"]');
+  const recalc = () => {
+    if (!box) return;
+    const chosen = customForm.querySelector('input[name="cloth_choice"]:checked');
+    const clothAmt = chosen && cfg.cloths[chosen.value] ? Number(cfg.cloths[chosen.value]) || 0 : 0;
+    const stitchAmt = qSel && cfg.qualities[qSel.value] ? Number(cfg.qualities[qSel.value]) || 0 : 0;
+    if (elCloth) elCloth.textContent = fmt(clothAmt);
+    if (elStitch) elStitch.textContent = fmt(stitchAmt);
+    if (elTotal) elTotal.textContent = fmt(clothAmt + stitchAmt);
+    if (elNote) elNote.textContent = chosen && chosen.value === "theme"
+      ? "You picked a theme colour instead of a catalogue cloth, so no cloth amount is included — we will confirm the cloth price with you on the call."
+      : "Estimate only — the final price is confirmed with you before stitching.";
+  };
+  customForm.addEventListener("change", recalc);
+  recalc();
+}
+const seoBtn = document.getElementById("seo-more");
+if (seoBtn) seoBtn.addEventListener("click", () => {
+  const wrap = document.getElementById("seo-wrap");
+  const open = wrap.classList.toggle("open");
+  seoBtn.setAttribute("aria-expanded", open ? "true" : "false");
+  seoBtn.textContent = open ? "Read less" : "Read more";
+});
+
 /* ---------- PWA ---------- */
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {});
 let deferredPrompt = null;

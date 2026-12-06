@@ -22,6 +22,21 @@ Then open:
 environment variable on your hosting (see DEPLOY-GUIDE.md). On Windows, in the
 same terminal window: `$env:OWNER_PASSWORD="your-password"` then `node server.js`.
 
+**Sessions survive restarts (v8):** the owner login and all form (CSRF)
+tokens are signed with a stable secret derived from `OWNER_PASSWORD`, and
+the owner session is a signed cookie — so when your hosting sleeps or
+restarts the server (common on free tiers), you stay logged in and any
+form you had open still submits instead of failing with "form session has
+expired". One consequence to know: **changing `OWNER_PASSWORD` logs out
+every existing session and invalidates open forms** — that is expected;
+just log in again with the new password. "Log out all sessions" in the
+panel still works instantly (it rotates an internal session epoch).
+
+**Login never blocked by an expired form (v8.1):** the login and
+two-factor verify forms no longer depend on a form token at all, so the
+owner can always sign in; every other form in the store and panel keeps
+its full token (CSRF) protection exactly as before.
+
 ## Interface standard (2026-12-04 spec build)
 
 The whole interface — storefront and Owner Panel — follows the owner's
@@ -282,3 +297,20 @@ would not need to change.
 - `public/` — styles, client JS, self-hosted fonts (`fonts/`), photos (`images/`), your uploads (`uploads/`), app icons
 - `DEPLOY-GUIDE.md` — step-by-step: putting this store on the public internet
 - `.env.example` — all environment settings in one place
+
+## v9 — what is new
+
+- **Stock section** (Owner Panel → Stock): every suit's stock in one place, low/out-of-stock rows highlighted, quick +1 / −1 and set-value with Save. The shop shows "Sold Out" at 0.
+- **Paid ↔ Unpaid is reversible** on Orders, and **advance / partial payments** can be recorded per order ("Amount received so far") — the balance due shows on the order, and reaching the full total marks it Paid.
+- **Delivery amount at Delivered**: the status form asks what you paid the courier and stores it on the order. If that order is later **Returned**, the amount appears in Accounts as **"Delivery loss on returns"** and reduces net profit.
+- **Accounts, upgraded**: expense entries are **editable** (not just deletable) and have **categories** (Stitching, Fabric, Courier, Rent, Utilities, Advertising, Other — add your own). The main page is a **summary only**: compact cards (including **To Receive** / **To Pay**), this-month-vs-last-month comparison, spend by category, a per-suit profit table, and the **Khata list**. A **Daily Cash Book** (cash in / out / balance per day) and a fuller **accountant CSV export** (delivered orders, returns with delivery loss, expenses by category, khata balances) are one click away.
+- **Khata (individual ledgers)**: add any person — worker, supplier, customer, owner — and open their own sheet: entries in **Given** / **Received** columns with a running balance (To Receive / To Pay), one simple add-entry form, and entries can be edited. Khata totals feed the Accounts summary, the cash book and the export.
+- **Ready Designs — up to 3 photos** per design (upload / store photo / URL per slot), shown in the design gallery and on the Custom page.
+- **Custom Studio section** (Owner Panel → Custom Studio): manage the stitching **quality options** (name + stitching amount), the **cloth catalogue** (cloth name + colour swatch code + amount) and the **design detail option lists** (Neckline, Sleeve Style, Button Type — one option per line).
+- **Custom form, upgraded**: customers pick a cloth from the catalogue (colour swatch + price shown) with a **live estimate** (cloth + stitching), or — if their cloth is not listed — pick a **theme colour** instead. Measurements are **separate labelled boxes** (Chest, Shoulder, Sleeve Length, Shirt Length, Waist, Hip, Trouser Length, Neck), design details are selectable, and customers can attach **up to 3 reference photos**. Everything is stored on the request and shown in the Custom Inbox.
+- **Analytics** also shows the **best-selling suit**, the **most-returned suit** and the **most-viewed suits** (from suit page views).
+- **Automatic backup to Gmail** (Owner Panel → Backup): enter your Gmail address and a **Gmail App Password**, choose daily or weekly, switch it ON, and the store emails itself a full backup (database + JSON export) on schedule; "Send Backup Now" tests it immediately and the last result is always shown honestly. An App Password needs **2-Step Verification** turned on in your Google account (Google account → Security → App passwords). The App Password is stored **only in this store's own database**, is never shown again after saving, and is excluded from the JSON export.
+- **Forgot password**: the login page's "Forgot password?" link sends a 6-digit code to your saved admin WhatsApp number (shown on screen in local mode, like the sign-in code). Entering it lets you set a **new password**, which is stored hashed in the store and then works **instead of** the hosting password; the `OWNER_PASSWORD` environment variable stays as the fallback (changing it on the hosting always works, and removes the need for the stored one). If no admin WhatsApp number is saved, the page says honestly that recovery is unavailable there and to change `OWNER_PASSWORD` on the hosting.
+- **Mobile home page** is shorter: fewer suits per section on phones (the rest are one tap away in the collection), the long article sits behind a "Read more" button, sections are tighter, and buttons are slightly smaller on small screens. Desktop is unchanged.
+- **WhatsApp button**: the floating WhatsApp button appears on every shop page as soon as a main or support number is saved in the panel (and disappears if the numbers are removed).
+- `src/backup-mail.js` — the zero-dependency Gmail sender (SMTP over TLS) used by the automatic backup.

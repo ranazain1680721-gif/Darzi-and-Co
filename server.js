@@ -4,18 +4,20 @@ import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypt
 import { gzipSync } from "node:zlib";
 import { extname, join, dirname, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { db, getSettings, setSetting, slugify } from "./src/db.js";
+import { db, getSettings, setSetting, slugify, listSetting, objSetting, DEFAULT_QUALITIES, DEFAULT_CLOTH_CATALOGUE, DEFAULT_DESIGN_OPTIONS, DEFAULT_EXPENSE_CATEGORIES, MEASUREMENT_FIELDS } from "./src/db.js";
 import { seed } from "./src/seed.js";
 import * as R from "./src/render.js";
 import * as O from "./src/owner.js";
 import { sendWhatsApp, waLink, waNumber, cloudConfigured } from "./src/whatsapp.js";
+import { sendBackupEmail } from "./src/backup-mail.js";
 
 seed();
 const root = dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3000);
 const OWNER_PASSWORD = process.env.OWNER_PASSWORD || "change-me-now";
-const sessions = new Map(); // token -> expiry (in-memory; re-login after restart)
-const pending2fa = new Map(); // token -> { code, expiry, attempts }
+// (v8) Owner sessions and 2FA pending state are stateless signed cookies —
+// see the signing block below. Nothing auth-related lives in memory, so a
+// server restart never logs the owner out or kills an open form.
 
 const siteUrl = (req) => {
   if (process.env.SITE_URL) return process.env.SITE_URL.replace(/\/$/, "");
@@ -34,7 +36,13 @@ const SEC_HEADERS = {
 };
 const send = (req, res, status, type, body) => {
   const headers = { "Content-Type": type, ...SEC_HEADERS };
-  if (req._cidNew) headers["Set-Cookie"] = `cid=${req._cid}; HttpOnly; Path=/; SameSite=Lax; Max-Age=31536000`;
+  if (req._cidNew) {
+    // Merge with any Set-Cookie a handler already queued (e.g. the 2FA
+    // pending cookie on the login response) instead of overwriting it.
+    const c = `cid=${req._cid}; HttpOnly; Path=/; SameSite=Lax; Max-Age=31536000`;
+    const prev = res.getHeader("Set-Cookie");
+    headers["Set-Cookie"] = prev ? [].concat(prev, c) : c;
+  }
   if (type.startsWith("text/html")) headers["Cache-Control"] = "no-cache";
   let data = body;
   if (typeof body === "string" && body.length > 1024 && /^(text\/|application\/(json|xml|manifest))/.test(type)
@@ -61,14 +69,55 @@ async function bodyBuffer(req) {
   }
   return Buffer.concat(chunks);
 }
-// CSRF: per-session tokens derived by HMAC from a per-boot secret and the
-// visitor cookie (customers) or the owner session token (panel). Forms
-// carry the token in a hidden field; app.js sends it as a header.
-const CSRF_SECRET = randomBytes(32);
-const csrfFor = (base) => createHmac("sha256", CSRF_SECRET).update(base).digest("hex");
+// Stateless auth + CSRF (v8): the signing secret is STABLE — derived from
+// OWNER_PASSWORD, not per-boot randomness — so CSRF tokens and the signed
+// owner-session cookie stay valid across server restarts (free-tier hosts
+// sleep and recycle the process; with a per-boot secret every open form
+// died with "form session has expired" and the owner was logged out).
+// Changing OWNER_PASSWORD rotates this secret and therefore invalidates
+// all existing sessions and form tokens — acceptable and expected.
+// CSRF tokens are HMACs of the visitor cookie (customers) or the owner
+// session id (panel). Forms carry the token in a hidden field; app.js
+// sends it as a header.
+const SIGNING_SECRET = createHash("sha256").update(OWNER_PASSWORD + "::darzi-co-signing-v1").digest();
+const csrfFor = (base) => createHmac("sha256", SIGNING_SECRET).update(base).digest("hex");
+const signValue = (obj) => {
+  const payload = Buffer.from(JSON.stringify(obj)).toString("base64url");
+  return payload + "." + createHmac("sha256", SIGNING_SECRET).update(payload).digest("hex");
+};
+const readSigned = (raw) => {
+  if (!raw || typeof raw !== "string") return null;
+  const dot = raw.lastIndexOf(".");
+  if (dot < 1) return null;
+  const payload = raw.slice(0, dot), sig = raw.slice(dot + 1);
+  const expected = createHmac("sha256", SIGNING_SECRET).update(payload).digest("hex");
+  const a = createHash("sha256").update(sig).digest();
+  const b = createHash("sha256").update(expected).digest();
+  if (!timingSafeEqual(a, b)) return null;
+  try { return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")); } catch { return null; }
+};
+// "Log out all sessions" bumps this epoch in the settings table; signed
+// session cookies carry the epoch they were issued under and stop working
+// as soon as it no longer matches.
+const sessionEpoch = () => {
+  const v = Number(getSettings().session_epoch || 1);
+  return Number.isFinite(v) && v >= 1 ? Math.floor(v) : 1;
+};
 function checkCsrf(req, fields) {
   if (req.method !== "POST") return;
   if ((req.url || "").startsWith("/payment/callback")) return; // gateway server-to-server, HMAC-signed instead
+  // (v8.1) The two pre-auth POSTs are exempt from the token check. Login CSRF
+  // is not a meaningful attack against a single-owner panel: the password is
+  // protected by the brute-force lockout and optional 2FA, and the 2FA verify
+  // is itself gated by the unguessable signed pending cookie (HttpOnly,
+  // SameSite=Lax). Exempting them removes a whole class of "form session has
+  // expired" dead-ends at the door. CSRF stays enforced on EVERY other POST,
+  // including all owner panel actions, checkout and the APIs.
+  const reqPath = (req.url || "").split("?")[0];
+  // (v9) The password-reset POSTs join the exemption for the same reason:
+  // they are pre-authentication and gated by the unguessable signed pending
+  // cookie + the WhatsApp code itself, never by a form token.
+  if (reqPath === "/owner/login" || reqPath === "/owner/verify" || reqPath === "/owner/forgot" || reqPath === "/owner/reset") return;
   const sent = String((fields && fields._csrf) || req.headers["x-csrf-token"] || "");
   const ok = (req._csrfTokens || []).some((t) => {
     const a = createHash("sha256").update(sent).digest();
@@ -122,21 +171,44 @@ async function bodyParams(req) {
   return out;
 }
 const cookies = (req) => Object.fromEntries((req.headers.cookie || "").split(";").map((x) => x.trim().split("=")).filter((x) => x.length === 2));
-const isOwner = (req) => { const t = cookies(req).owner; return t && sessions.has(t) && sessions.get(t) > Date.now(); };
+// Queue a Set-Cookie without clobbering ones a handler already queued
+// (a single response may set the pending + owner + cid cookies together).
+function queueCookie(res, str) {
+  const prev = res.getHeader("Set-Cookie");
+  res.setHeader("Set-Cookie", prev ? [].concat(prev, str) : str);
+}
+// Owner session = signed cookie: base64url({uid, sid, epoch, exp}) + HMAC.
+// Verified fresh on every request; no server-side session store, so it
+// survives restarts. Expiry ~7 days; "logout all" bumps the epoch.
+function parseOwnerSession(req) {
+  const p = readSigned(cookies(req).owner);
+  if (!p || p.uid !== "owner" || !p.sid || !(Number(p.exp) > Date.now())) return null;
+  if (p.epoch !== sessionEpoch()) return null;
+  return p;
+}
+const isOwner = (req) => !!parseOwnerSession(req);
+// (v9) Effective password: a password set through "Forgot password?" is
+// stored as a SHA-256 hash in settings (pw_override_hash) and wins; the
+// OWNER_PASSWORD environment variable stays the fallback (and the way back
+// in if the override is ever lost with the database).
 function passwordOk(password) {
-  const a = createHash("sha256").update(String(password)).digest();
-  const b = createHash("sha256").update(OWNER_PASSWORD).digest();
+  const override = String(getSettings().pw_override_hash || "");
+  const expectedHex = override || createHash("sha256").update(OWNER_PASSWORD).digest("hex");
+  const a = createHash("sha256").update(createHash("sha256").update(String(password)).digest("hex")).digest();
+  const b = createHash("sha256").update(expectedHex).digest();
   return timingSafeEqual(a, b);
 }
+const usingDefaultPw = () => OWNER_PASSWORD === "change-me-now" && !getSettings().pw_override_hash;
 function startSession(req, res) {
-  const now = Date.now();
-  for (const [t, exp] of sessions) if (exp <= now) sessions.delete(t); // prune expired tokens
-  const old = cookies(req).owner;
-  if (old) sessions.delete(old); // regenerate: any previous session id dies at login
-  const token = randomBytes(24).toString("hex");
-  sessions.set(token, Date.now() + 1000 * 60 * 60 * 12);
-  res.setHeader("Set-Cookie", `owner=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=43200`);
+  const payload = {
+    uid: "owner",
+    sid: randomBytes(18).toString("hex"), // fresh id per login; panel CSRF tokens derive from it
+    epoch: sessionEpoch(),
+    exp: Date.now() + 1000 * 60 * 60 * 24 * 7,
+  };
+  queueCookie(res, `owner=${signValue(payload)}; HttpOnly; Path=/; SameSite=Lax; Max-Age=604800`);
 }
+const clearOwnerCookie = (res) => queueCookie(res, "owner=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
 async function saveUpload(file) {
   if (!file || !file.data || !file.data.length) return "";
   const ext = (extname(file.filename || "").toLowerCase() || ".jpg").replace(/[^.a-z0-9]/g, "");
@@ -168,7 +240,17 @@ async function serveStatic(req, res, pathname) {
       res.end(); return true;
     }
     const data = await readFile(file);
-    res.writeHead(200, { "Content-Type": MIME[extname(file)] || "application/octet-stream", "Cache-Control": "public, max-age=86400", "ETag": etag, ...SEC_HEADERS });
+    const type = MIME[extname(file)] || "application/octet-stream";
+    // (v9 perf) Gzip static text assets (CSS/JS/SVG/HTML-ish) when the
+    // browser accepts it — the stylesheet alone drops from ~73 KB to
+    // ~13 KB on the wire, which matters on a free server + slow phones.
+    // The ETag stays the file's own tag, so 304 revalidation still works.
+    if (/\bgzip\b/.test(String(req.headers["accept-encoding"] || "")) && /^(text\/|application\/(javascript|manifest))/.test(type) && data.length > 1024) {
+      const gz = gzipSync(data);
+      res.writeHead(200, { "Content-Type": type, "Cache-Control": "public, max-age=86400", "ETag": etag, "Content-Encoding": "gzip", "Vary": "Accept-Encoding", ...SEC_HEADERS });
+      res.end(gz); return true;
+    }
+    res.writeHead(200, { "Content-Type": type, "Cache-Control": "public, max-age=86400", "ETag": etag, ...SEC_HEADERS });
     res.end(data); return true;
   } catch { return false; }
 }
@@ -184,6 +266,60 @@ function manifest(s) {
   });
 }
 
+// ---------- (v9) Gmail backup: one honest send, used by the panel's
+// "Send backup now" button and by the hourly schedule check below.
+async function runGmailBackup(kind) {
+  const st = getSettings();
+  const to = String(st.backup_gmail || "").trim();
+  const appPw = String(st.backup_app_password || "").trim();
+  if (!to || !appPw) {
+    const msg = "Not sent — add your Gmail address and App Password first, then save.";
+    setSetting("backup_last_status", msg);
+    return msg;
+  }
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); } catch { /* best effort */ }
+  let dbBytes;
+  try { dbBytes = readFileSync(DB_FILE); }
+  catch (e) { const msg = "Not sent — the database file could not be read: " + e.message; setSetting("backup_last_status", msg); return msg; }
+  const dump = {};
+  for (const t of ["settings", "products", "orders", "custom_requests", "discount_codes", "articles", "reviews", "ready_designs", "expenses", "persons", "khata_entries"]) {
+    try { dump[t] = db.prepare(`SELECT * FROM ${t}`).all(); } catch { dump[t] = []; }
+  }
+  if (Array.isArray(dump.settings)) dump.settings = dump.settings.filter((r) => r.key !== "backup_app_password" && r.key !== "pw_override_hash");
+  const jsonText = JSON.stringify({ exported_at: new Date().toISOString(), tables: dump }, null, 2);
+  const day = new Date().toISOString().slice(0, 10);
+  const r = await sendBackupEmail({
+    gmail: to, appPassword: appPw,
+    subject: `Darzi & Co. store backup — ${day} (${kind === "manual" ? "manual test" : "automatic"})`,
+    text: `Hello,\n\nAttached is a backup of your Darzi & Co. store (${kind === "manual" ? "sent by the Send Backup Now button" : "sent automatically on schedule"}).\n\n- store.db — the full database (restore by replacing data/store.db while the store is stopped, see DEPLOY-GUIDE.md)\n- darzi-co-export.json — a readable copy of every table\n\nProduct photos live in the public/images and public/uploads folders — copy those too for a complete backup.\n\nKeep this email safe.`,
+    attachments: [
+      { filename: `store-${day}.db`, content: dbBytes },
+      { filename: `darzi-co-export-${day}.json`, content: Buffer.from(jsonText, "utf8") },
+    ],
+  });
+  if (r.sent) {
+    setSetting("backup_last_sent", new Date().toISOString());
+    setSetting("backup_last_status", "Sent to " + to + " on " + day + " (" + (kind === "manual" ? "manual test" : "automatic") + ").");
+    return "Backup sent to " + to + ". Check your Gmail inbox.";
+  }
+  setSetting("backup_last_status", "FAILED on " + day + ": " + r.error);
+  return "Backup was NOT sent: " + r.error;
+}
+
+// Hourly check: send the automatic Gmail backup when it is due (daily =
+// 24h since the last successful send, weekly = 7 days). unref() so the
+// timer never keeps the process alive on its own.
+setInterval(async () => {
+  try {
+    const st = getSettings();
+    if (st.backup_on !== "1") return;
+    if (!st.backup_gmail || !st.backup_app_password) return;
+    const last = Date.parse(st.backup_last_sent || "");
+    const dueMs = st.backup_freq === "daily" ? 24 * 3600 * 1000 : 7 * 24 * 3600 * 1000;
+    if (!Number.isFinite(last) || Date.now() - last >= dueMs) await runGmailBackup("auto");
+  } catch { /* a failed scheduled send must never crash the store */ }
+}, 3600 * 1000).unref();
+
 async function handle(req, res) {
   const url = new URL(req.url, "http://x");
   const path = url.pathname;
@@ -193,9 +329,10 @@ async function handle(req, res) {
   const ck = cookies(req);
   req._cid = ck.cid || randomBytes(16).toString("hex");
   req._cidNew = !ck.cid;
-  req._csrfTokens = [csrfFor("cust:" + req._cid)];
-  if (ck.owner) req._csrfTokens.push(csrfFor("owner:" + ck.owner));
-  req._csrfPage = isOwner(req) ? csrfFor("owner:" + ck.owner) : req._csrfTokens[0];
+  req._ownerSession = parseOwnerSession(req);
+  req._csrfTokens = [csrfFor("csrf:" + req._cid)];
+  if (req._ownerSession) req._csrfTokens.push(csrfFor("csrf:owner:" + req._ownerSession.sid));
+  req._csrfPage = req._ownerSession ? csrfFor("csrf:owner:" + req._ownerSession.sid) : req._csrfTokens[0];
 
   if (path === "/manifest.webmanifest") return send(req, res, 200, "application/manifest+json", manifest(s));
   if (path === "/robots.txt") return send(req, res, 200, "text/plain", `User-agent: *\nAllow: /\nDisallow: /owner\nSitemap: ${base}/sitemap.xml\n`);
@@ -253,19 +390,57 @@ async function handle(req, res) {
     const designs = db.prepare("SELECT * FROM ready_designs WHERE active=1 ORDER BY id").all();
     const chosenId = Number(url.searchParams.get("design") || 0);
     const chosen = chosenId && R.svcOn(s, "ready_order") ? designs.find((d) => d.id === chosenId) : null;
-    return html(req, res, R.customPage(s, designs, chosen, base));
+    const studio = {
+      qualities: listSetting(s, "custom_qualities", DEFAULT_QUALITIES),
+      catalogue: listSetting(s, "cloth_catalogue", DEFAULT_CLOTH_CATALOGUE),
+      designOptions: objSetting(s, "design_options", DEFAULT_DESIGN_OPTIONS),
+    };
+    return html(req, res, R.customPage(s, designs, chosen, base, studio));
   }
   if (req.method === "POST" && path === "/custom") {
     const f = await bodyParams(req);
     if (!R.svcOn(s, "custom")) return html(req, res, R.simplePage(s, "Custom Orders Paused", "<p>Our tailoring studio is not taking new custom requests right now. Please browse the ready-to-wear collections, or message us on WhatsApp about a future order.</p>", path, base), 403);
     if (!f.name || !f.phone) return html(req, res, R.simplePage(s, "Missing details", "<p>Please go back and add your name and phone number.</p>", path, base), 400);
     const designId = Number(f.design_id) || 0;
-    const refImage = await saveUpload(f.__file);
-    db.prepare(`INSERT INTO custom_requests(name,phone,email,fabric,colour,opacity,style,measurements,notes,design_id,reference_image) VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
+    // (v9) Cloth catalogue choice — the estimate is recomputed HERE from
+    // the panel-managed lists, never trusted from the browser.
+    const catalogue = listSetting(s, "cloth_catalogue", DEFAULT_CLOTH_CATALOGUE);
+    const qualities = listSetting(s, "custom_qualities", DEFAULT_QUALITIES);
+    const designOptions = objSetting(s, "design_options", DEFAULT_DESIGN_OPTIONS);
+    const choice = String(f.cloth_choice || "");
+    const cloth = choice && choice !== "theme" ? catalogue.find((c) => c.id === choice) : null;
+    const quality = qualities.find((q) => q.name === String(f.quality || "")) || qualities[0] || null;
+    const estimate = (cloth ? Number(cloth.amount) || 0 : 0) + (quality ? Number(quality.price) || 0 : 0);
+    // Structured measurements: separate boxes, stored as JSON AND folded
+    // into the legacy free-text column so old displays keep working.
+    const measObj = {};
+    for (const [key, label] of MEASUREMENT_FIELDS) {
+      const v = String(f["m_" + key] || "").trim().slice(0, 10);
+      if (v) measObj[label] = v;
+    }
+    const measText = Object.entries(measObj).map(([k, v]) => `${k} ${v}`).join(", ");
+    const extraNotes = String(f.measurements || "").slice(0, 300);
+    const measurementsCol = [measText, extraNotes].filter(Boolean).join(" · ").slice(0, 300);
+    // Design detail options (Neckline / Sleeve Style / Button Type…).
+    const details = {};
+    for (const group of Object.keys(designOptions)) {
+      const field = "detail_" + group.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const v = String(f[field] || "").trim().slice(0, 60);
+      if (v) details[group] = v;
+    }
+    // Up to 3 reference photos.
+    const refImgs = [];
+    for (const key of ["photo", "photo2", "photo3"]) {
+      const up = f.__files && f.__files[key] ? await saveUpload(f.__files[key]) : "";
+      if (up) refImgs.push(up);
+    }
+    db.prepare(`INSERT INTO custom_requests(name,phone,email,fabric,colour,opacity,style,measurements,notes,design_id,reference_image,cloth_name,cloth_colour,quality_name,estimate,details,measurements_json,reference_images) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
       .run(String(f.name).slice(0, 80), String(f.phone).slice(0, 30), String(f.email || "").slice(0, 80),
-        String(f.fabric || ""), String(f.colour || "#0f5132"), Number(f.opacity) || 100,
-        String(f.style || ""), String(f.measurements || "").slice(0, 300), String(f.notes || "").slice(0, 500), designId, refImage);
-    return html(req, res, R.simplePage(s, "Request Received", "<p>Thank you! Your custom suit request is in our inbox. We will call you to confirm measurements and price.</p>", path, base));
+        cloth ? cloth.name : (quality ? quality.name : ""), String(f.colour || "#0f5132"), Number(f.opacity) || 100,
+        String(f.style || ""), measurementsCol, String(f.notes || "").slice(0, 500), designId, refImgs[0] || "",
+        cloth ? cloth.name : "", cloth ? String(cloth.colour || "") : "", quality ? quality.name : "", estimate,
+        JSON.stringify(details), JSON.stringify(measObj), JSON.stringify(refImgs));
+    return html(req, res, R.simplePage(s, "Request Received", `<p>Thank you! Your custom suit request is in our inbox.${estimate ? ` The estimate shown for your choices was <strong>${R.pkr(estimate)}</strong> (cloth + stitching) — we will confirm the final price with you before stitching.` : " We will call you to confirm the cloth, measurements and price."}</p>`, path, base));
   }
   if (req.method === "GET" && path === "/articles") {
     if (!R.pageOn(s, "articles")) return redirect(res, "/");
@@ -495,44 +670,96 @@ async function handle(req, res) {
   }
 
   // ---------- owner panel ----------
-  if (path === "/owner/login" && req.method === "GET") return html(req, res, O.loginPage("", { defaultPw: OWNER_PASSWORD === "change-me-now" }));
+  if (path === "/owner/login" && req.method === "GET") return html(req, res, O.loginPage("", { defaultPw: usingDefaultPw() }));
   if (path === "/owner/login" && req.method === "POST") {
     const f = await bodyParams(req);
     const ip = req.socket.remoteAddress || "unknown";
     const fails = (loginFails.get(ip) || []).filter((t) => Date.now() - t < 10 * 60 * 1000);
-    if (fails.length >= 5) return html(req, res, O.loginPage("Too many failed attempts. Please wait 10 minutes and try again.", { defaultPw: OWNER_PASSWORD === "change-me-now" }), 429);
+    if (fails.length >= 5) return html(req, res, O.loginPage("Too many failed attempts. Please wait 10 minutes and try again.", { defaultPw: usingDefaultPw() }), 429);
     if (!passwordOk(f.password)) {
       fails.push(Date.now()); loginFails.set(ip, fails);
-      return html(req, res, O.loginPage("Login failed — please check your password and try again.", { defaultPw: OWNER_PASSWORD === "change-me-now" }), 401);
+      return html(req, res, O.loginPage("Login failed — please check your password and try again.", { defaultPw: usingDefaultPw() }), 401);
     }
     loginFails.delete(ip);
     if (s.admin_whatsapp && s.wa_2fa !== "0") {
-      // Two-factor: 6-digit code, 10-minute expiry, max 5 attempts.
-      const token = randomBytes(18).toString("hex");
+      // Two-factor: 6-digit code, 10-minute expiry, max 5 attempts. The
+      // pending state travels in a signed cookie (code stored HMAC-hashed,
+      // never plaintext), so a server restart mid-login no longer loses it.
       const code = String(Math.floor(100000 + Math.random() * 900000));
-      pending2fa.set(token, { code, expiry: Date.now() + 10 * 60 * 1000, attempts: 0 });
+      const pend = signValue({ stage: "2fa", exp: Date.now() + 10 * 60 * 1000, attempts: 0, codeHash: createHmac("sha256", SIGNING_SECRET).update("2fa:" + code).digest("hex") });
       const r = await sendWhatsApp(s, s.admin_whatsapp, `Your ${s.store_name} Owner Panel login code is ${code}. It expires in 10 minutes.`);
-      res.setHeader("Set-Cookie", `pending=${token}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`);
+      queueCookie(res, `pending=${pend}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`);
       return html(req, res, O.verifyPage({ cloudSent: r.sent, localCode: r.sent ? "" : code, attemptsLeft: 5 }));
     }
     startSession(req, res);
     return redirect(res, "/owner");
   }
   if (path === "/owner/verify" && req.method === "POST") {
-    const token = cookies(req).pending;
-    const pend = token ? pending2fa.get(token) : null;
-    if (!pend) return redirect(res, "/owner/login");
-    if (pend.expiry <= Date.now()) { pending2fa.delete(token); return html(req, res, O.loginPage("That code has expired. Please log in again.", { defaultPw: OWNER_PASSWORD === "change-me-now" }), 401); }
+    const pend = readSigned(cookies(req).pending);
+    const clearPend = () => queueCookie(res, "pending=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+    if (!pend || pend.stage !== "2fa") return redirect(res, "/owner/login");
+    if (!(Number(pend.exp) > Date.now())) { clearPend(); return html(req, res, O.loginPage("That code has expired. Please log in again.", { defaultPw: usingDefaultPw() }), 401); }
     const f = await bodyParams(req);
-    pend.attempts++;
-    if (pend.attempts > 5) { pending2fa.delete(token); return html(req, res, O.loginPage("Too many wrong codes. Please log in again.", { defaultPw: OWNER_PASSWORD === "change-me-now" }), 429); }
-    if (String(f.code || "").trim() !== pend.code)
-      return html(req, res, O.verifyPage({ error: "Wrong code — please check and try again.", cloudSent: cloudConfigured(s), localCode: cloudConfigured(s) ? "" : pend.code, attemptsLeft: Math.max(0, 5 - pend.attempts) }), 401);
-    pending2fa.delete(token);
+    const attempts = (Number(pend.attempts) || 0) + 1;
+    if (attempts > 5) { clearPend(); return html(req, res, O.loginPage("Too many wrong codes. Please log in again.", { defaultPw: usingDefaultPw() }), 429); }
+    const givenHash = createHmac("sha256", SIGNING_SECRET).update("2fa:" + String(f.code || "").trim()).digest("hex");
+    const ga = createHash("sha256").update(givenHash).digest();
+    const gb = createHash("sha256").update(String(pend.codeHash || "")).digest();
+    if (!timingSafeEqual(ga, gb)) {
+      // Re-issue the pending cookie with the incremented attempt counter.
+      // (Local mode note: the code itself is only stored hashed now, so it
+      // cannot be re-shown here — it was displayed on the previous screen.)
+      queueCookie(res, `pending=${signValue({ ...pend, attempts })}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`);
+      return html(req, res, O.verifyPage({ error: "Wrong code — please check and try again.", cloudSent: cloudConfigured(s), localCode: "", attemptsLeft: Math.max(0, 5 - attempts) }), 401);
+    }
+    clearPend();
     startSession(req, res);
     return redirect(res, "/owner");
   }
-  if (path === "/owner/logout") { sessions.delete(cookies(req).owner); return redirect(res, "/owner/login"); }
+  // ---------- (v9) forgot password: code to the admin WhatsApp number ----
+  if (path === "/owner/forgot" && req.method === "GET")
+    return html(req, res, O.forgotPage({ hasNumber: Boolean(s.admin_whatsapp) }));
+  if (path === "/owner/forgot" && req.method === "POST") {
+    await bodyParams(req); // CSRF-exempt (pre-auth); lockout below applies
+    const ip = req.socket.remoteAddress || "unknown";
+    const fails = (loginFails.get(ip) || []).filter((t) => Date.now() - t < 10 * 60 * 1000);
+    if (fails.length >= 5) return html(req, res, O.forgotPage({ hasNumber: Boolean(s.admin_whatsapp), error: "Too many attempts. Please wait 10 minutes and try again." }), 429);
+    if (!s.admin_whatsapp) return html(req, res, O.forgotPage({ hasNumber: false }), 400);
+    fails.push(Date.now()); loginFails.set(ip, fails); // max 5 code requests per 10 min per address
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const pend = signValue({ stage: "reset", exp: Date.now() + 10 * 60 * 1000, attempts: 0, codeHash: createHmac("sha256", SIGNING_SECRET).update("2fa:" + code).digest("hex") });
+    const r = await sendWhatsApp(s, s.admin_whatsapp, `Your ${s.store_name} Owner Panel password-reset code is ${code}. It expires in 10 minutes. If you did not ask for this, ignore it — your password has not changed.`);
+    queueCookie(res, `pending=${pend}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`);
+    return html(req, res, O.resetPage({ cloudSent: r.sent, localCode: r.sent ? "" : code, attemptsLeft: 5 }));
+  }
+  if (path === "/owner/reset" && req.method === "POST") {
+    const pend = readSigned(cookies(req).pending);
+    const clearPend = () => queueCookie(res, "pending=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+    if (!pend || pend.stage !== "reset") return redirect(res, "/owner/forgot");
+    if (!(Number(pend.exp) > Date.now())) { clearPend(); return html(req, res, O.forgotPage({ hasNumber: Boolean(s.admin_whatsapp), error: "That code has expired. Please request a new one." }), 401); }
+    const f = await bodyParams(req);
+    const attempts = (Number(pend.attempts) || 0) + 1;
+    if (attempts > 5) { clearPend(); return html(req, res, O.forgotPage({ hasNumber: Boolean(s.admin_whatsapp), error: "Too many wrong codes. Please request a new one." }), 429); }
+    const givenHash = createHmac("sha256", SIGNING_SECRET).update("2fa:" + String(f.code || "").trim()).digest("hex");
+    const ga = createHash("sha256").update(givenHash).digest();
+    const gb = createHash("sha256").update(String(pend.codeHash || "")).digest();
+    if (!timingSafeEqual(ga, gb)) {
+      queueCookie(res, `pending=${signValue({ ...pend, attempts })}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`);
+      return html(req, res, O.resetPage({ error: "Wrong code — please check and try again.", cloudSent: cloudConfigured(s), localCode: "", attemptsLeft: Math.max(0, 5 - attempts) }), 401);
+    }
+    const pw = String(f.password || ""), pw2 = String(f.password2 || "");
+    if (pw.length < 8) { queueCookie(res, `pending=${signValue({ ...pend, attempts: attempts - 1 })}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`); return html(req, res, O.resetPage({ error: "Please choose a password of at least 8 characters.", cloudSent: cloudConfigured(s), localCode: "", attemptsLeft: Math.max(0, 5 - attempts) }), 400); }
+    if (pw !== pw2) { queueCookie(res, `pending=${signValue({ ...pend, attempts: attempts - 1 })}; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`); return html(req, res, O.resetPage({ error: "The two passwords do not match — please type them again.", cloudSent: cloudConfigured(s), localCode: "", attemptsLeft: Math.max(0, 5 - attempts) }), 400); }
+    // Success: store the override hash (login checks it before the env
+    // password), sign out every existing session via the epoch, and send
+    // the owner back to the login page to use the new password.
+    setSetting("pw_override_hash", createHash("sha256").update(pw).digest("hex"));
+    setSetting("session_epoch", String(sessionEpoch() + 1));
+    clearPend();
+    clearOwnerCookie(res);
+    return html(req, res, O.loginPage("", { defaultPw: false, note: "Your password has been changed. Please log in with your new password." }));
+  }
+  if (path === "/owner/logout") { clearOwnerCookie(res); return redirect(res, "/owner/login"); }
   if (path.startsWith("/owner")) {
     if (!isOwner(req)) return redirect(res, "/owner/login");
     if (req.method === "GET" && path === "/owner") {
@@ -562,7 +789,7 @@ async function handle(req, res) {
         missCount: n("SELECT COUNT(DISTINCT term) n FROM search_misses"),
         days, top,
         recent: db.prepare("SELECT code,customer,total,status FROM orders ORDER BY id DESC LIMIT 5").all(),
-        contactSet: Boolean(s.phone || s.email), passwordChanged: OWNER_PASSWORD !== "change-me-now",
+        contactSet: Boolean(s.phone || s.email), passwordChanged: !usingDefaultPw(),
         siteUrlSet: Boolean(process.env.SITE_URL), adsenseSet: Boolean(s.adsense_code),
         whatsappSet: Boolean(s.admin_whatsapp), pendingAlerts,
       }));
@@ -599,6 +826,21 @@ async function handle(req, res) {
     const sd = path.match(/^\/owner\/suits\/(\d+)\/delete$/);
     if (req.method === "POST" && sd) { db.prepare("DELETE FROM products WHERE id=?").run(Number(sd[1])); return redirect(res, "/owner/suits"); }
 
+    // ---------- (v9) Stock: one place for every suit's stock ----------
+    if (req.method === "GET" && path === "/owner/stock") return html(req, res, O.stockPage(allProducts()));
+    const stm = path.match(/^\/owner\/stock\/(\d+)$/);
+    if (req.method === "POST" && stm) {
+      const f = await bodyParams(req);
+      const p = productById(stm[1]);
+      if (p) {
+        const next = f.delta !== undefined && f.delta !== ""
+          ? Math.max(0, (Number(p.stock) || 0) + (Number(f.delta) || 0))
+          : Math.max(0, Number(f.stock) || 0);
+        db.prepare("UPDATE products SET stock=? WHERE id=?").run(next, p.id);
+      }
+      return redirect(res, "/owner/stock?saved=1");
+    }
+
     if (req.method === "GET" && path === "/owner/designs") return html(req, res, O.designsAdminPage(db.prepare("SELECT * FROM ready_designs ORDER BY id").all()));
     if (req.method === "GET" && path === "/owner/designs/new") return html(req, res, O.designForm());
     const dm = path.match(/^\/owner\/designs\/(\d+)$/);
@@ -608,10 +850,18 @@ async function handle(req, res) {
       let image = String(f.image_choice || f.image || "/images/designer-design.webp");
       const uploaded = await saveUpload(f.__file);
       if (uploaded) image = uploaded;
-      if (f.id) db.prepare("UPDATE ready_designs SET name=?,price=?,image=?,description=?,active=? WHERE id=?")
-        .run(String(f.name || "Design").slice(0, 120), Number(f.price) || 0, image, String(f.description || ""), f.active ? 1 : 0, Number(f.id));
-      else db.prepare("INSERT INTO ready_designs(name,price,image,description,active) VALUES(?,?,?,?,?)")
-        .run(String(f.name || "Design").slice(0, 120), Number(f.price) || 0, image, String(f.description || ""), f.active ? 1 : 0);
+      // (v9) Photos 2 and 3 — same upload / store-photo / URL pattern as suits.
+      const extras = [];
+      for (const n of [2, 3]) {
+        const up = f.__files && f.__files["photo" + n] ? await saveUpload(f.__files["photo" + n]) : "";
+        const chosen = up || String(f["image_choice" + n] || f["image" + n] || "").trim();
+        if (chosen) extras.push(chosen);
+      }
+      const imagesJson = JSON.stringify(extras.slice(0, 2));
+      if (f.id) db.prepare("UPDATE ready_designs SET name=?,price=?,image=?,description=?,active=?,images=? WHERE id=?")
+        .run(String(f.name || "Design").slice(0, 120), Number(f.price) || 0, image, String(f.description || ""), f.active ? 1 : 0, imagesJson, Number(f.id));
+      else db.prepare("INSERT INTO ready_designs(name,price,image,description,active,images) VALUES(?,?,?,?,?,?)")
+        .run(String(f.name || "Design").slice(0, 120), Number(f.price) || 0, image, String(f.description || ""), f.active ? 1 : 0, imagesJson);
       return redirect(res, "/owner/designs?saved=1");
     }
     const dd = path.match(/^\/owner\/designs\/(\d+)\/delete$/);
@@ -651,20 +901,53 @@ async function handle(req, res) {
       const code = "DC-M" + Date.now().toString(36).toUpperCase() + "-" + randomBytes(3).toString("hex").toUpperCase();
       db.exec("BEGIN");
       try {
-        db.prepare(`INSERT INTO orders(code,customer,phone,email,address,payment,items,total,discount_code,discount_amount,notes,source,payment_status,delivery_charge)
-          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(code, String(f.customer).slice(0, 80), String(f.phone || "").replace(/[^\d+]/g, "").slice(0, 30),
+        db.prepare(`INSERT INTO orders(code,customer,phone,email,address,payment,items,total,discount_code,discount_amount,notes,source,payment_status,delivery_charge,amount_received)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(code, String(f.customer).slice(0, 80), String(f.phone || "").replace(/[^\d+]/g, "").slice(0, 30),
           "", String(f.address || "").slice(0, 300), String(f.payment || "Cash").slice(0, 30),
           JSON.stringify(items), total, "", disc, String(f.notes || "").slice(0, 300), "offline",
-          f.payment_status === "Unpaid" ? "Unpaid" : "Paid", dCharge);
+          f.payment_status === "Unpaid" ? "Unpaid" : "Paid", dCharge, f.payment_status === "Unpaid" ? 0 : total);
         for (const [pid, q] of need) db.prepare("UPDATE products SET stock = stock - ? WHERE id=?").run(q, pid);
         db.exec("COMMIT");
       } catch (e) { db.exec("ROLLBACK"); throw e; }
       return redirect(res, "/owner/orders?saved=1");
     }
     const os = path.match(/^\/owner\/orders\/(\d+)\/status$/);
-    if (req.method === "POST" && os) { const f = await bodyParams(req); db.prepare("UPDATE orders SET status=? WHERE id=?").run(String(f.status), Number(os[1])); return redirect(res, "/owner/orders"); }
+    if (req.method === "POST" && os) {
+      const f = await bodyParams(req);
+      // (v9) The status form carries the courier amount the owner paid.
+      // It is stored with the order; if the order is later Returned, the
+      // amount shows in Accounts as "Delivery loss on returns".
+      const dc = Math.max(0, Number(f.delivery_cost) || 0);
+      db.prepare("UPDATE orders SET status=?, delivery_cost=? WHERE id=?").run(String(f.status), dc, Number(os[1]));
+      return redirect(res, "/owner/orders");
+    }
     const op = path.match(/^\/owner\/orders\/(\d+)\/paid$/);
-    if (req.method === "POST" && op) { await bodyParams(req); db.prepare("UPDATE orders SET payment_status='Paid' WHERE id=?").run(Number(op[1])); return redirect(res, "/owner/orders?saved=1"); }
+    if (req.method === "POST" && op) {
+      const f = await bodyParams(req);
+      const o = db.prepare("SELECT * FROM orders WHERE id=?").get(Number(op[1]));
+      if (o) {
+        // (v9) Paid is reversible: a misclick can be undone. Marking Paid
+        // records the full total as received; marking Unpaid clears it —
+        // Accounts and the cash book follow the current state.
+        if (f.mark === "unpaid") db.prepare("UPDATE orders SET payment_status='Unpaid', amount_received=0 WHERE id=?").run(o.id);
+        else db.prepare("UPDATE orders SET payment_status='Paid', amount_received=? WHERE id=?").run(Math.max(Number(o.amount_received) || 0, Number(o.total) || 0), o.id);
+      }
+      return redirect(res, "/owner/orders?saved=1");
+    }
+    const orc = path.match(/^\/owner\/orders\/(\d+)\/received$/);
+    if (req.method === "POST" && orc) {
+      const f = await bodyParams(req);
+      const o = db.prepare("SELECT * FROM orders WHERE id=?").get(Number(orc[1]));
+      if (o) {
+        // (v9) Advance / partial payments: add what was received; reaching
+        // the full total marks the order Paid, part-way is "Partially paid".
+        const add = Math.max(0, Number(f.amount) || 0);
+        const received = Math.min(Number(o.total) || 0, (Number(o.amount_received) || 0) + add);
+        const status = received >= (Number(o.total) || 0) && Number(o.total) > 0 ? "Paid" : received > 0 ? "Partially paid" : o.payment_status;
+        db.prepare("UPDATE orders SET amount_received=?, payment_status=? WHERE id=?").run(received, status, o.id);
+      }
+      return redirect(res, "/owner/orders?saved=1");
+    }
     if (req.method === "GET" && path === "/owner/payments") return html(req, res, O.paymentsPage(s));
     if (req.method === "POST" && path === "/owner/payments") {
       const f = await bodyParams(req);
@@ -688,48 +971,187 @@ async function handle(req, res) {
     const is2 = path.match(/^\/owner\/inbox\/(\d+)\/status$/);
     if (req.method === "POST" && is2) { const f = await bodyParams(req); db.prepare("UPDATE custom_requests SET status=? WHERE id=?").run(String(f.status), Number(is2[1])); return redirect(res, "/owner/inbox"); }
 
+    // ---------- (v9) Accounts: summary, khata, cash book, exports -------
+    const costOfOrders = (orders) => orders.reduce((sum, o) => sum + JSON.parse(o.items || "[]").reduce((a, i) => {
+      if (i.cost != null) return a + (Number(i.cost) || 0) * i.qty; // manual orders carry their cost per line
+      const p = productById(i.id); return a + (p ? Number(p.cost_price) || 0 : 0) * i.qty;
+    }, 0), 0);
+    const khataBalance = (personId) => {
+      const r = db.prepare("SELECT COALESCE(SUM(CASE WHEN kind='given' THEN amount ELSE -amount END),0) AS bal FROM khata_entries WHERE person_id=?").get(personId);
+      return Number(r.bal) || 0; // Given − Received; positive = to receive
+    };
+    const allPersons = () => db.prepare("SELECT * FROM persons ORDER BY name").all()
+      .map((p) => ({ ...p, balance: khataBalance(p.id) }));
+    const expenseCategories = () => listSetting(s, "expense_categories", DEFAULT_EXPENSE_CATEGORIES);
     if (req.method === "GET" && path === "/owner/accounts/export.csv") {
       const month = String(url.searchParams.get("month") || "");
       const like = month ? month + "%" : "%";
-      const rows = [["Type", "Detail", "Amount", "Date"]];
-      for (const o of db.prepare("SELECT * FROM orders WHERE status='Delivered' AND created_at LIKE ?").all(like))
-        rows.push(["Delivered order", o.code, o.total, String(o.created_at).slice(0, 10)]);
-      for (const o of db.prepare("SELECT * FROM orders WHERE status='Returned' AND created_at LIKE ?").all(like))
-        rows.push(["Returned order", o.code, o.total, String(o.created_at).slice(0, 10)]);
-      for (const e of db.prepare("SELECT * FROM expenses WHERE created_at LIKE ?").all(like))
-        rows.push(["Expense", e.label, e.amount, String(e.created_at).slice(0, 10)]);
-      const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(",")).join("\n");
+      const rows = [["Darzi & Co. — Accounts Register", month ? "Month: " + month : "All time", "", ""]];
+      const push = (a, b, c, d) => rows.push([a, b, c, d]);
+      push("", "", "", "");
+      push("Section", "Detail", "Amount (Rs)", "Date");
+      const deliveredX = db.prepare("SELECT * FROM orders WHERE status='Delivered' AND created_at LIKE ? ORDER BY created_at").all(like);
+      for (const o of deliveredX) push("Delivered order", o.code, o.total, String(o.created_at).slice(0, 10));
+      push("Total revenue (delivered)", "", deliveredX.reduce((a, o) => a + o.total, 0), "");
+      const returnedX = db.prepare("SELECT * FROM orders WHERE status='Returned' AND created_at LIKE ? ORDER BY created_at").all(like);
+      for (const o of returnedX) { push("Returned order", o.code, o.total, String(o.created_at).slice(0, 10)); push("Delivery loss on return", o.code, Number(o.delivery_cost) || 0, String(o.created_at).slice(0, 10)); }
+      push("Total delivery loss on returns", "", returnedX.reduce((a, o) => a + (Number(o.delivery_cost) || 0), 0), "");
+      for (const e of db.prepare("SELECT * FROM expenses WHERE created_at LIKE ? ORDER BY created_at").all(like))
+        push("Expense — " + (e.category || "Other"), e.label, e.amount, String(e.created_at).slice(0, 10));
+      const catTotals = {};
+      for (const e of db.prepare("SELECT * FROM expenses WHERE created_at LIKE ?").all(like)) catTotals[e.category || "Other"] = (catTotals[e.category || "Other"] || 0) + e.amount;
+      for (const [c, t] of Object.entries(catTotals)) push("Expenses total — " + c, "", t, "");
+      for (const p of allPersons()) push("Khata balance — " + p.name + " (" + p.type + ")", p.balance >= 0 ? "To receive" : "To pay", Math.abs(p.balance), "");
+      const csv = rows.map((r) => r.map((c) => `"${String(c ?? "").replace(/"/g, '""')}"`).join(",")).join("\n");
       res.writeHead(200, { "Content-Type": "text/csv", "Content-Disposition": "attachment; filename=darzi-accounts.csv", ...SEC_HEADERS });
       res.end(csv); return;
+    }
+    if (req.method === "GET" && path === "/owner/accounts/cashbook") {
+      // Cash in: order payments received (by order date) + khata Received.
+      // Cash out: expenses + khata Given. Last 30 days with activity.
+      const inRows = db.prepare(`SELECT date(created_at) AS day, COALESCE(SUM(amount_received),0) AS amt FROM orders WHERE amount_received>0 AND status!='Cancelled' GROUP BY day`).all();
+      const inK = db.prepare(`SELECT entry_date AS day, COALESCE(SUM(amount),0) AS amt FROM khata_entries WHERE kind='received' GROUP BY day`).all();
+      const outE = db.prepare(`SELECT date(created_at) AS day, COALESCE(SUM(amount),0) AS amt FROM expenses GROUP BY day`).all();
+      const outK = db.prepare(`SELECT entry_date AS day, COALESCE(SUM(amount),0) AS amt FROM khata_entries WHERE kind='given' GROUP BY day`).all();
+      const byDay = new Map();
+      const add = (rows, key) => { for (const r of rows) { const d = byDay.get(r.day) || { day: r.day, in: 0, out: 0 }; d[key] += Number(r.amt) || 0; byDay.set(r.day, d); } };
+      add(inRows, "in"); add(inK, "in"); add(outE, "out"); add(outK, "out");
+      let bal = 0;
+      const days = [...byDay.values()].sort((a, b) => a.day < b.day ? -1 : 1).slice(-30)
+        .map((d) => { bal += d.in - d.out; return { ...d, balance: bal }; });
+      return html(req, res, O.cashbookPage(days));
     }
     if (req.method === "GET" && path === "/owner/accounts") {
       const month = String(url.searchParams.get("month") || "");
       const like = month ? month + "%" : "%";
       const delivered = db.prepare("SELECT * FROM orders WHERE status='Delivered' AND created_at LIKE ?").all(like);
       const returned = db.prepare("SELECT * FROM orders WHERE status='Returned' AND created_at LIKE ?").all(like);
-      const costOf = (orders) => orders.reduce((sum, o) => sum + JSON.parse(o.items || "[]").reduce((a, i) => {
-        if (i.cost != null) return a + (Number(i.cost) || 0) * i.qty; // manual orders carry their cost per line
-        const p = productById(i.id); return a + (p ? Number(p.cost_price) || 0 : 0) * i.qty;
-      }, 0), 0);
       const expenses = db.prepare("SELECT * FROM expenses WHERE created_at LIKE ? ORDER BY id DESC").all(like);
       const expensesTotal = expenses.reduce((a, e) => a + e.amount, 0);
       const revenue = delivered.reduce((a, o) => a + o.total, 0);
-      const cost = costOf(delivered);
+      const cost = costOfOrders(delivered);
       const returnsLoss = returned.reduce((a, o) => a + o.total, 0);
+      const deliveryLoss = returned.reduce((a, o) => a + (Number(o.delivery_cost) || 0), 0);
       const grossProfit = revenue - cost;
+      const byCat = new Map();
+      for (const e of expenses) byCat.set(e.category || "Other", (byCat.get(e.category || "Other") || 0) + e.amount);
+      const perSuitMap = {};
+      for (const o of delivered) for (const i of JSON.parse(o.items || "[]")) {
+        const lineCost = i.cost != null ? Number(i.cost) || 0 : (productById(i.id) ? Number(productById(i.id).cost_price) || 0 : 0);
+        const cur = perSuitMap[i.name] || { name: i.name, qty: 0, revenue: 0, cost: 0 };
+        cur.qty += i.qty; cur.revenue += i.price * i.qty; cur.cost += lineCost * i.qty;
+        perSuitMap[i.name] = cur;
+      }
+      const perSuit = Object.values(perSuitMap).map((p) => ({ ...p, profit: p.revenue - p.cost })).sort((a, b) => b.profit - a.profit);
+      const monthStats = (ym) => {
+        const d = db.prepare("SELECT * FROM orders WHERE created_at LIKE ?").all(ym + "%");
+        const del = d.filter((o) => o.status === "Delivered");
+        return { orders: d.filter((o) => o.status !== "Cancelled").length, revenue: del.reduce((a, o) => a + o.total, 0), profit: del.reduce((a, o) => a + o.total, 0) - costOfOrders(del) };
+      };
+      const nowD = new Date();
+      const ymOf = (dt) => dt.getFullYear() + "-" + String(dt.getMonth() + 1).padStart(2, "0");
+      const compare = { thisMonth: monthStats(ymOf(nowD)), lastMonth: monthStats(ymOf(new Date(nowD.getFullYear(), nowD.getMonth() - 1, 1))) };
+      const persons = allPersons();
       return html(req, res, O.accountsPage({
         deliveredCount: delivered.length, returnedCount: returned.length, revenue,
-        costOfDelivered: cost, grossProfit, returnsLoss, expensesTotal,
-        netProfit: grossProfit - expensesTotal, expenses, month,
+        costOfDelivered: cost, grossProfit, returnsLoss, deliveryLoss, expensesTotal,
+        netProfit: grossProfit - expensesTotal - deliveryLoss, expenses, month,
+        byCategory: [...byCat.entries()].map(([category, total]) => ({ category, total })).sort((a, b) => b.total - a.total),
+        categories: expenseCategories(), perSuit, compare, khata: persons,
+        toReceive: persons.reduce((a, p) => a + Math.max(0, p.balance), 0),
+        toPay: persons.reduce((a, p) => a + Math.max(0, -p.balance), 0),
+        today: new Date().toISOString().slice(0, 10),
       }));
     }
     if (req.method === "POST" && path === "/owner/accounts/expenses") {
       const f = await bodyParams(req);
-      db.prepare("INSERT INTO expenses(label,amount) VALUES(?,?)").run(String(f.label || "Expense").slice(0, 80), Math.max(0, Number(f.amount) || 0));
+      const cats = expenseCategories();
+      const cat = cats.includes(String(f.category)) ? String(f.category) : "Other";
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(String(f.date || "")) ? String(f.date) : new Date().toISOString().slice(0, 10);
+      db.prepare("INSERT INTO expenses(label,amount,category,created_at) VALUES(?,?,?,?)")
+        .run(String(f.label || "Expense").slice(0, 80), Math.max(0, Number(f.amount) || 0), cat, date + " 12:00:00");
       return redirect(res, "/owner/accounts");
+    }
+    if (req.method === "POST" && path === "/owner/accounts/categories") {
+      const f = await bodyParams(req);
+      const cats = expenseCategories();
+      const name = String(f.category || "").trim().slice(0, 40);
+      if (name && !cats.includes(name)) { cats.push(name); setSetting("expense_categories", JSON.stringify(cats)); }
+      return redirect(res, "/owner/accounts?saved=1");
+    }
+    const ee = path.match(/^\/owner\/accounts\/expenses\/(\d+)\/edit$/);
+    if (req.method === "GET" && ee) {
+      const e = db.prepare("SELECT * FROM expenses WHERE id=?").get(Number(ee[1]));
+      return e ? html(req, res, O.expenseForm(e, expenseCategories())) : redirect(res, "/owner/accounts");
+    }
+    if (req.method === "POST" && ee) {
+      const f = await bodyParams(req);
+      const cats = expenseCategories();
+      const cat = cats.includes(String(f.category)) ? String(f.category) : "Other";
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(String(f.date || "")) ? String(f.date) : null;
+      if (date) db.prepare("UPDATE expenses SET label=?,amount=?,category=?,created_at=? WHERE id=?")
+        .run(String(f.label || "Expense").slice(0, 80), Math.max(0, Number(f.amount) || 0), cat, date + " 12:00:00", Number(ee[1]));
+      else db.prepare("UPDATE expenses SET label=?,amount=?,category=? WHERE id=?")
+        .run(String(f.label || "Expense").slice(0, 80), Math.max(0, Number(f.amount) || 0), cat, Number(ee[1]));
+      return redirect(res, "/owner/accounts?saved=1");
     }
     const ed = path.match(/^\/owner\/accounts\/expenses\/(\d+)\/delete$/);
     if (req.method === "POST" && ed) { db.prepare("DELETE FROM expenses WHERE id=?").run(Number(ed[1])); return redirect(res, "/owner/accounts"); }
+    // ----- Khata (individual ledgers) -----
+    if (req.method === "POST" && path === "/owner/khata") {
+      const f = await bodyParams(req);
+      const name = String(f.name || "").trim().slice(0, 80);
+      if (name) db.prepare("INSERT INTO persons(name,type,phone) VALUES(?,?,?)")
+        .run(name, ["Worker", "Supplier", "Customer", "Owner", "Other"].includes(String(f.type)) ? String(f.type) : "Other", String(f.phone || "").replace(/[^\d+]/g, "").slice(0, 30));
+      return redirect(res, "/owner/accounts?saved=1");
+    }
+    const kp = path.match(/^\/owner\/khata\/(\d+)$/);
+    if (req.method === "GET" && kp) {
+      const person = db.prepare("SELECT * FROM persons WHERE id=?").get(Number(kp[1]));
+      if (!person) return redirect(res, "/owner/accounts");
+      const entries = db.prepare("SELECT * FROM khata_entries WHERE person_id=? ORDER BY entry_date, id").all(person.id);
+      let bal = 0;
+      for (const e of entries) { bal += e.kind === "given" ? e.amount : -e.amount; e.runBal = bal; }
+      return html(req, res, O.khataSheet(person, entries, bal));
+    }
+    const ka = path.match(/^\/owner\/khata\/(\d+)\/entries$/);
+    if (req.method === "POST" && ka) {
+      const f = await bodyParams(req);
+      const date = /^\d{4}-\d{2}-\d{2}$/.test(String(f.date || "")) ? String(f.date) : new Date().toISOString().slice(0, 10);
+      db.prepare("INSERT INTO khata_entries(person_id,entry_date,kind,amount,note,category) VALUES(?,?,?,?,?,?)")
+        .run(Number(ka[1]), date, f.kind === "received" ? "received" : "given", Math.max(0, Number(f.amount) || 0), String(f.note || "").slice(0, 120), String(f.category || "").slice(0, 40));
+      return redirect(res, "/owner/khata/" + ka[1] + "?saved=1");
+    }
+    const ke = path.match(/^\/owner\/khata\/entries\/(\d+)\/edit$/);
+    if (req.method === "GET" && ke) {
+      const e = db.prepare("SELECT * FROM khata_entries WHERE id=?").get(Number(ke[1]));
+      if (!e) return redirect(res, "/owner/accounts");
+      const person = db.prepare("SELECT * FROM persons WHERE id=?").get(e.person_id);
+      return html(req, res, O.khataEntryForm(person, e));
+    }
+    if (req.method === "POST" && ke) {
+      const f = await bodyParams(req);
+      const e = db.prepare("SELECT * FROM khata_entries WHERE id=?").get(Number(ke[1]));
+      if (e) {
+        const date = /^\d{4}-\d{2}-\d{2}$/.test(String(f.date || "")) ? String(f.date) : e.entry_date;
+        db.prepare("UPDATE khata_entries SET entry_date=?,kind=?,amount=?,note=?,category=? WHERE id=?")
+          .run(date, f.kind === "received" ? "received" : "given", Math.max(0, Number(f.amount) || 0), String(f.note || "").slice(0, 120), String(f.category || "").slice(0, 40), e.id);
+        return redirect(res, "/owner/khata/" + e.person_id + "?saved=1");
+      }
+      return redirect(res, "/owner/accounts");
+    }
+    const kd = path.match(/^\/owner\/khata\/entries\/(\d+)\/delete$/);
+    if (req.method === "POST" && kd) {
+      const e = db.prepare("SELECT * FROM khata_entries WHERE id=?").get(Number(kd[1]));
+      db.prepare("DELETE FROM khata_entries WHERE id=?").run(Number(kd[1]));
+      return redirect(res, "/owner/khata/" + (e ? e.person_id : ""));
+    }
+    const kpd = path.match(/^\/owner\/khata\/(\d+)\/delete$/);
+    if (req.method === "POST" && kpd) {
+      db.prepare("DELETE FROM khata_entries WHERE person_id=?").run(Number(kpd[1]));
+      db.prepare("DELETE FROM persons WHERE id=?").run(Number(kpd[1]));
+      return redirect(res, "/owner/accounts?saved=1");
+    }
 
     if (req.method === "GET" && path === "/owner/analytics/export.csv") {
       const range = ["7", "30", "90"].includes(url.searchParams.get("range")) ? url.searchParams.get("range") : "30";
@@ -750,8 +1172,20 @@ async function handle(req, res) {
       for (const o of db.prepare("SELECT items FROM orders WHERE status!='Cancelled'").all())
         for (const i of JSON.parse(o.items || "[]")) topMap[i.name] = (topMap[i.name] || 0) + i.qty;
       const top = Object.entries(topMap).map(([name, qty]) => ({ name, qty })).sort((a, b) => b.qty - a.qty).slice(0, 8);
+      // (v9) Returns + product page views for the new rankings.
+      const retMap = {};
+      for (const o of db.prepare("SELECT items FROM orders WHERE status='Returned'").all())
+        for (const i of JSON.parse(o.items || "[]")) retMap[i.name] = (retMap[i.name] || 0) + i.qty;
+      const returnedTop = Object.entries(retMap).map(([name, qty]) => ({ name, qty })).sort((a, b) => b.qty - a.qty).slice(0, 5);
+      const slugToName = new Map(allProducts().map((p) => [p.slug, p.name]));
+      const viewMap = {};
+      for (const v of db.prepare("SELECT path FROM page_views WHERE path LIKE '/product/%'").all()) {
+        const nm = slugToName.get(v.path.slice("/product/".length));
+        if (nm) viewMap[nm] = (viewMap[nm] || 0) + 1;
+      }
+      const mostViewed = Object.entries(viewMap).map(([name, views]) => ({ name, views })).sort((a, b) => b.views - a.views).slice(0, 5);
       const misses = db.prepare("SELECT term, COUNT(*) AS n FROM search_misses GROUP BY term ORDER BY n DESC LIMIT 15").all();
-      return html(req, res, O.analyticsPage({ days, totalViews, totalOrders, conversion: totalViews ? Math.round(totalOrders / totalViews * 1000) / 10 : 0, top, misses, range, revenue, mobilePct: totalViews ? Math.round(mobile / totalViews * 100) : 0 }));
+      return html(req, res, O.analyticsPage({ days, totalViews, totalOrders, conversion: totalViews ? Math.round(totalOrders / totalViews * 1000) / 10 : 0, top, misses, range, revenue, mobilePct: totalViews ? Math.round(mobile / totalViews * 100) : 0, bestSeller: top[0] || null, mostReturned: returnedTop[0] || null, returnedTop, mostViewed }));
     }
 
     if (req.method === "GET" && path === "/owner/codes") {
@@ -789,6 +1223,62 @@ async function handle(req, res) {
       for (const k of ["wa_float", "newsletter", "reviews", "custom", "ready_order"]) setSetting("svc_" + k, f["svc_" + k] ? "1" : "0");
       return redirect(res, "/owner/design?saved=1");
     }
+    // ---------- (v9) Custom Studio: qualities, cloth catalogue, options --
+    const studioData = () => ({
+      qualities: listSetting(s, "custom_qualities", DEFAULT_QUALITIES),
+      catalogue: listSetting(s, "cloth_catalogue", DEFAULT_CLOTH_CATALOGUE),
+      designOptions: objSetting(s, "design_options", DEFAULT_DESIGN_OPTIONS),
+    });
+    if (req.method === "GET" && path === "/owner/studio") return html(req, res, O.studioPage(studioData()));
+    if (req.method === "POST" && path === "/owner/studio/qualities") {
+      const f = await bodyParams(req);
+      const list = studioData().qualities;
+      const name = String(f.name || "").trim().slice(0, 60);
+      if (name) { list.push({ id: "q" + Date.now().toString(36), name, price: Math.max(0, Number(f.price) || 0) }); setSetting("custom_qualities", JSON.stringify(list)); }
+      return redirect(res, "/owner/studio?saved=1");
+    }
+    if (req.method === "POST" && path === "/owner/studio/qualities/save") {
+      const f = await bodyParams(req);
+      const list = studioData().qualities.map((q) => q.id === String(f.id) ? { ...q, name: String(f.name || q.name).trim().slice(0, 60) || q.name, price: Math.max(0, Number(f.price) || 0) } : q);
+      setSetting("custom_qualities", JSON.stringify(list));
+      return redirect(res, "/owner/studio?saved=1");
+    }
+    if (req.method === "POST" && path === "/owner/studio/qualities/delete") {
+      const f = await bodyParams(req);
+      setSetting("custom_qualities", JSON.stringify(studioData().qualities.filter((q) => q.id !== String(f.id))));
+      return redirect(res, "/owner/studio?saved=1");
+    }
+    if (req.method === "POST" && path === "/owner/studio/cloth") {
+      const f = await bodyParams(req);
+      const list = studioData().catalogue;
+      const name = String(f.name || "").trim().slice(0, 60);
+      const colour = /^#[0-9a-fA-F]{6}$/.test(String(f.colour || "")) ? String(f.colour) : "#888888";
+      if (name) { list.push({ id: "c" + Date.now().toString(36), name, colour_name: String(f.colour_name || "").trim().slice(0, 40), colour, amount: Math.max(0, Number(f.amount) || 0) }); setSetting("cloth_catalogue", JSON.stringify(list)); }
+      return redirect(res, "/owner/studio?saved=1");
+    }
+    if (req.method === "POST" && path === "/owner/studio/cloth/save") {
+      const f = await bodyParams(req);
+      const hexTxt = String(f.colour_hex || "").trim();
+      const colour = /^#[0-9a-fA-F]{6}$/.test(hexTxt) ? hexTxt : (/^#[0-9a-fA-F]{6}$/.test(String(f.colour || "")) ? String(f.colour) : null);
+      const list = studioData().catalogue.map((c) => c.id === String(f.id) ? { ...c, name: String(f.name || c.name).trim().slice(0, 60) || c.name, colour_name: String(f.colour_name || "").trim().slice(0, 40), colour: colour || c.colour, amount: Math.max(0, Number(f.amount) || 0) } : c);
+      setSetting("cloth_catalogue", JSON.stringify(list));
+      return redirect(res, "/owner/studio?saved=1");
+    }
+    if (req.method === "POST" && path === "/owner/studio/cloth/delete") {
+      const f = await bodyParams(req);
+      setSetting("cloth_catalogue", JSON.stringify(studioData().catalogue.filter((c) => c.id !== String(f.id))));
+      return redirect(res, "/owner/studio?saved=1");
+    }
+    if (req.method === "POST" && path === "/owner/studio/options") {
+      const f = await bodyParams(req);
+      const out = {};
+      for (const group of Object.keys(studioData().designOptions)) {
+        const lines = String(f["group_" + group] || "").split("\n").map((x) => x.trim().slice(0, 60)).filter(Boolean);
+        out[group] = lines.length ? lines : studioData().designOptions[group];
+      }
+      setSetting("design_options", JSON.stringify(out));
+      return redirect(res, "/owner/studio?saved=1");
+    }
     if (req.method === "GET" && path === "/owner/whatsapp") {
       const lockouts = [...loginFails.entries()].filter(([, ts]) => ts.filter((t) => Date.now() - t < 10 * 60 * 1000).length >= 5).map(([ip]) => ip);
       return html(req, res, O.whatsappPage(s, { cloudOn: cloudConfigured(s), lockouts, testNote: url.searchParams.get("test") || "" }));
@@ -821,7 +1311,10 @@ async function handle(req, res) {
     }
     if (req.method === "POST" && path === "/owner/logout-all") {
       await bodyParams(req); // CSRF check (form carries the token)
-      sessions.clear();
+      // Stateless sessions can't be deleted server-side, so bump the epoch:
+      // every owner cookie issued under the old epoch stops verifying.
+      setSetting("session_epoch", String(sessionEpoch() + 1));
+      clearOwnerCookie(res);
       return redirect(res, "/owner/login");
     }
     if (req.method === "GET" && path === "/owner/social") return html(req, res, O.socialPage(s));
@@ -832,7 +1325,7 @@ async function handle(req, res) {
       setSetting("social_autopost", f.social_autopost ? "1" : "0");
       return redirect(res, "/owner/social?saved=1");
     }
-    if (req.method === "GET" && path === "/owner/backup") return html(req, res, O.backupPage());
+    if (req.method === "GET" && path === "/owner/backup") return html(req, res, O.backupPage(s, url.searchParams.get("note") || ""));
     if (req.method === "GET" && path === "/owner/backup/download") {
       try { db.exec("PRAGMA wal_checkpoint(TRUNCATE);"); } catch {}
       const data = await readFile(join(root, "data", "store.db"));
@@ -841,11 +1334,29 @@ async function handle(req, res) {
     }
     if (req.method === "GET" && path === "/owner/backup/export.json") {
       const dump = {};
-      for (const t of ["settings", "products", "orders", "custom_requests", "discount_codes", "articles", "reviews", "ready_designs", "expenses"])
+      for (const t of ["settings", "products", "orders", "custom_requests", "discount_codes", "articles", "reviews", "ready_designs", "expenses", "persons", "khata_entries"])
         dump[t] = db.prepare(`SELECT * FROM ${t}`).all();
+      // Never export secrets: the Gmail App Password and any password
+      // override are dropped from the JSON export entirely.
+      if (Array.isArray(dump.settings)) dump.settings = dump.settings.filter((r) => r.key !== "backup_app_password" && r.key !== "pw_override_hash");
       const body = JSON.stringify(dump, null, 2);
       res.writeHead(200, { "Content-Type": "application/json", "Content-Disposition": "attachment; filename=darzi-co-export.json", ...SEC_HEADERS });
       res.end(body); return;
+    }
+    // ---------- (v9) Automatic Gmail backup: settings + send-now --------
+    if (req.method === "POST" && path === "/owner/backup/gmail") {
+      const f = await bodyParams(req);
+      setSetting("backup_gmail", String(f.backup_gmail || "").trim().slice(0, 120));
+      // Empty password field = keep the saved one (it is never shown back).
+      if (String(f.backup_app_password || "").trim()) setSetting("backup_app_password", String(f.backup_app_password).replace(/\s+/g, ""));
+      setSetting("backup_freq", f.backup_freq === "daily" ? "daily" : "weekly");
+      setSetting("backup_on", f.backup_on ? "1" : "0");
+      return redirect(res, "/owner/backup?note=" + encodeURIComponent("Backup settings saved."));
+    }
+    if (req.method === "POST" && path === "/owner/backup/gmail/send") {
+      await bodyParams(req);
+      const note = await runGmailBackup("manual");
+      return redirect(res, "/owner/backup?note=" + encodeURIComponent(note));
     }
     return html(req, res, O.loginPage(), 404);
   }
